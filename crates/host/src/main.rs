@@ -271,6 +271,7 @@ enum Command {
         /// The host's password; read from GLIDEDESK_PASSWORD when not given.
         #[arg(long, env = "GLIDEDESK_PASSWORD", hide_env_values = true)]
         password: String,
+        /// The host's GameStream HTTP port (its `--gamestream-port`).
         #[arg(long, default_value_t = gamestream::HTTP_PORT)]
         port: u16,
     },

@@ -483,6 +483,14 @@ pub async fn send_pin(
     s.read_to_string(&mut out).await?;
     let (head, text) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
     if !head.starts_with("HTTP/1.1 200") {
+        // The host's own refusals say why; anything else answered for another server.
+        if text.trim().is_empty() {
+            let status = head.lines().next().filter(|l| !l.is_empty()).unwrap_or("no answer");
+            anyhow::bail!(
+                "{status} from port {port}: not a glidedesk host (another GameStream server such \
+                 as Sunshine?); with `serve --gamestream-port N`, give `pair --port N`"
+            );
+        }
         anyhow::bail!("{}", text.trim());
     }
     Ok(text.to_owned())

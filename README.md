@@ -273,6 +273,10 @@ Moonlight, which shows a PIN, and type it on the server:
 GLIDEDESK_PASSWORD='...' glidedesk-host pair 1234    # without a PIN: lists who is waiting
 ```
 
+When Sunshine (or another GameStream server) already has the usual ports, start the server
+with `--gamestream-port 57989` (the other ports move with it), add it in Moonlight as
+`<server>:57989`, and pair with `glidedesk-host pair --port 57989 1234`.
+
 Paired clients see the apps from `apps.conf` (plus **Desktop**) and can stream them: video in
 H.264 or HEVC at the resolution, frame rate and bitrate chosen in Moonlight, stereo, 5.1 or 7.1
 sound, keyboard and mouse. Streaming also uses 48010/tcp (RTSP), 47998/udp (video), 47999/udp
