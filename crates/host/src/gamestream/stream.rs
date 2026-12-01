@@ -252,6 +252,8 @@ pub struct Stream {
     lost: Mutex<Option<u64>>,
     bitrate: AtomicU32,
     sent: AtomicU64,
+    /// The app was quit (`/cancel`): the control stream tells the client the session ended.
+    terminate: AtomicBool,
 }
 
 impl Stream {
@@ -263,14 +265,23 @@ impl Stream {
     pub fn set_launch(&self, launch: Launch) {
         *self.video.lock().unwrap() = None;
         *self.audio.lock().unwrap() = None;
+        self.terminate.store(false, Ordering::Relaxed);
         *self.launch.lock().unwrap() = Some(launch);
     }
 
-    /// `/cancel`: the client quit the app.
+    /// `/cancel`: the client quit the app (maybe from another device). A client still
+    /// streaming it is told so over the control stream, as Sunshine does, instead of being
+    /// left on its last frame.
     pub fn clear_launch(&self) {
         *self.video.lock().unwrap() = None;
         *self.audio.lock().unwrap() = None;
         *self.launch.lock().unwrap() = None;
+        self.terminate.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the app was quit since the last call (for the control stream).
+    pub(super) fn take_terminate(&self) -> bool {
+        self.terminate.swap(false, Ordering::Relaxed)
     }
 
     /// The RTSP `ANNOUNCE` came: video starts once the client's first ping shows where to send
@@ -557,6 +568,7 @@ pub fn new(
         lost: Mutex::new(None),
         bitrate: AtomicU32::new(0),
         sent: AtomicU64::new(0),
+        terminate: AtomicBool::new(false),
     });
     {
         let stream = Arc::clone(&stream);

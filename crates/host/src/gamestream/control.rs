@@ -38,6 +38,10 @@ const INPUT: u16 = 0x0206;
 const START_A: u16 = 0x0305;
 const START_B: u16 = 0x0307;
 const RUMBLE: u16 = 0x010b;
+/// The host ended the session; the payload is an error code (BE u32).
+const TERMINATION: u16 = 0x0109;
+/// `NVST_DISCONN_SERVER_TERMINATED_CLOSED`: ended on purpose (Moonlight shows no error).
+const TERMINATED_CLOSED: u32 = 0x8003_0023;
 /// Sunshine extension: report a controller's motion sensor at a rate.
 const SET_MOTION_EVENT: u16 = 0x5501;
 
@@ -84,10 +88,12 @@ pub fn spawn(stream: Arc<Stream>, bind: SocketAddr, input: Option<InputForwarder
     Ok(())
 }
 
-/// The connected client and the sequence number of the host's next message.
+/// The connected client, its key (kept: a quit app's launch is gone when the client is told)
+/// and the sequence number of the host's next message.
 #[derive(Default)]
 struct Client {
     peer: Option<PeerID>,
+    key: [u8; 16],
     seq: u32,
 }
 
@@ -100,7 +106,17 @@ fn run(
     let mut client = Client::default();
     loop {
         while let Ok((kind, payload)) = outgoing.try_recv() {
-            send(&mut host, stream, &mut client, kind, &payload);
+            send(&mut host, &mut client, kind, &payload);
+        }
+        if stream.take_terminate()
+            && let Some(peer) = client.peer
+        {
+            info!("Telling Moonlight the app was quit");
+            send(&mut host, &mut client, TERMINATION, &TERMINATED_CLOSED.to_be_bytes());
+            // After what is queued (the message above) has gone.
+            if let Some(p) = host.get_peer_mut(peer) {
+                p.disconnect_later(0);
+            }
         }
         match host.service() {
             Ok(Some(event)) => on_event(event, stream, input, &mut client),
@@ -116,17 +132,11 @@ fn run(
 }
 
 /// Sends a message to the connected client, encrypted.
-fn send(
-    host: &mut Host<UdpSocket>,
-    stream: &Stream,
-    client: &mut Client,
-    kind: u16,
-    payload: &[u8],
-) {
-    let (Some(peer), Some(launch)) = (client.peer, stream.launch()) else {
+fn send(host: &mut Host<UdpSocket>, client: &mut Client, kind: u16, payload: &[u8]) {
+    let Some(peer) = client.peer else {
         return;
     };
-    let data = seal(&launch.key, client.seq, *b"HC", kind, payload);
+    let data = seal(&client.key, client.seq, *b"HC", kind, payload);
     client.seq = client.seq.wrapping_add(1);
     if let Some(p) = host.get_peer_mut(peer)
         && let Err(e) = p.send(0, &Packet::reliable(data.as_slice()))
@@ -143,16 +153,16 @@ fn on_event(
 ) {
     match event {
         Event::Connect { peer, data } => {
-            let expected = stream.launch().map(|l| l.connect_data);
-            if expected != Some(data) {
+            let Some(launch) = stream.launch().filter(|l| l.connect_data == data) else {
                 warn!(addr = ?peer.address(), "Control connection for no launched app");
                 peer.disconnect_now(0);
                 return;
-            }
+            };
             // As moonlight-common-c sets it for itself: 10 s without an answer ends it.
             peer.set_timeout(2, 10_000, 10_000);
             *client = Client {
                 peer: Some(peer.id()),
+                key: launch.key,
                 seq: 0,
             };
             info!(addr = ?peer.address(), "Moonlight control stream connected");
