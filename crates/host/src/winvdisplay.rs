@@ -45,6 +45,8 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::core::{GUID, Owned, PCWSTR};
 
 use crate::winsession::{Followed, Target};
@@ -482,6 +484,18 @@ impl Control {
         (width, height, hz): (u32, u32, u32),
         follow: Followed,
     ) -> Result<Arc<Self>> {
+        // The driver's monitors join the console's desktop only: a host inside a Remote
+        // Desktop session would wait for one that never shows there.
+        let (mut own, console) = (0u32, unsafe { WTSGetActiveConsoleSessionId() });
+        // SAFETY: plain out parameter.
+        if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut own) }.is_ok()
+            && own != console
+        {
+            bail!(
+                "this host runs in a Remote Desktop session (session {own}, the console is \
+                 {console}), where virtual displays do not show; run it as a service"
+            );
+        }
         // A monitor left over by a host that was killed with the watchdog off.
         driver.remove();
         let name = driver.add(width, height, hz)?;

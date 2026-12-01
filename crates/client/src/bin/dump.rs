@@ -45,6 +45,12 @@ struct Args {
     /// of monitor N (not 0) goes to `<out>.monN.h264`.
     #[arg(long, default_value_t = 1)]
     monitors: u8,
+    /// Only watch: no pointer moves (for a host serving a desktop someone is using).
+    #[arg(long)]
+    no_input: bool,
+    /// With --native --hevc: ask for HEVC 4:4:4.
+    #[arg(long)]
+    yuv444: bool,
 }
 
 /// The video of one monitor other than monitor 0.
@@ -63,9 +69,13 @@ struct FileSink {
     out: std::path::PathBuf,
     layout: Vec<glidedesk_proto::Monitor>,
     others: std::collections::BTreeMap<u8, MonitorFile>,
+    yuv444: bool,
 }
 
 impl VideoSink for FileSink {
+    fn yuv444(&self) -> bool {
+        self.yuv444
+    }
     fn layout(&mut self, monitors: &[glidedesk_proto::Monitor]) {
         eprintln!("layout {monitors:?}");
         self.layout = monitors.to_vec();
@@ -117,6 +127,7 @@ async fn main() -> Result<()> {
         out: a.out.clone(),
         layout: Vec::new(),
         others: Default::default(),
+        yuv444: a.yuv444,
     }));
     let monitors = if a.monitors > 1 {
         (0..a.monitors)
@@ -177,10 +188,12 @@ async fn main() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Keep moving the pointer so the remote cursor and input path get exercised.
         let t = start.elapsed().as_millis() as u16;
-        let _ = tx.send(Input::MouseMove {
-            x: 100 + t % 400,
-            y: 100,
-        });
+        if !a.no_input {
+            let _ = tx.send(Input::MouseMove {
+                x: 100 + t % 400,
+                y: 100,
+            });
+        }
         if !resized && start.elapsed() > total / 2 {
             if let Some((w, h)) = a.resize.as_deref().and_then(|s| s.split_once('x')) {
                 let _ = tx.send(Input::Resize {
