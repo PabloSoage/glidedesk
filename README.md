@@ -26,7 +26,7 @@ A remote desktop for Linux that aims to feel like Windows RDP, or better:
   almost nothing; only the ceiling a frame may reach follows the link, from the measured
   delay (it drops as soon as frames queue, and climbs back while the link is clean).
 
-**Status: v0.4, usable; still young.** The Linux server is tested on Ubuntu 24.04 (GNOME 46)
+**Status: v0.5, usable; still young.** The Linux server is tested on Ubuntu 24.04 (GNOME 46)
 and 26.04 (GNOME 50) with NVIDIA GPUs (VA-API encoding on AMD and Intel through WSL only). The
 clients run on Windows, Linux, Android and Termux, plus anything with Moonlight or a browser.
 The Windows server is a preview (see below).
@@ -64,30 +64,67 @@ the CPU, and is sent as soon as the desktop changes; a still desktop sends almos
 
 ## Quick start
 
-Files are on the [releases page](https://github.com/PabloSoage/glidedesk/releases). Clients
-log in with the server's user name and the password you give the server.
+Files are on the [releases page](https://github.com/PabloSoage/glidedesk/releases). Pick the
+server for the machine you want to reach, start it by hand to try it, then (if you like) let
+it start with the system. Clients log in with the user name and password shown for each one.
 
 **1. Start the server**
 
-- **Linux** (Ubuntu 24.04 or 26.04 with GNOME; take the host built for your Ubuntu):
+| Server | Try it (by hand) | Start with the system |
+|---|---|---|
+| **Linux** (Ubuntu 24.04 / 26.04, GNOME) | `glidedesk-session.sh -- glidedesk-host serve` | systemd service, every user logs in with their own account |
+| **Windows 10/11** (preview) | `glidedesk-host-windows-x86_64.exe serve` | Windows service, also at the lock screen and sign-in |
+| **Android phone** (preview) | the **glidedesk server** app | Shizuku (no prompt); with the ADB helper, again after each reboot |
+| **An X11 display** (Termux, X desktops) | `glidedesk-host serve --x11 :0` | — |
 
-  ```sh
-  sudo apt install gnome-shell pipewire wireplumber dbus-daemon ffmpeg libopus0
-  chmod +x glidedesk-host-linux-x86_64-ubuntu26.04 glidedesk-session.sh
-  export GLIDEDESK_PASSWORD='choose-a-password'
-  ./glidedesk-session.sh -- ./glidedesk-host-linux-x86_64-ubuntu26.04 serve --gamestream
-  sudo ufw allow 3389/tcp && sudo ufw allow 3390 && sudo ufw allow 3391   # if ufw is on
-  ```
+**Linux**, by hand (take the host built for your Ubuntu; 24.04 or 26.04):
 
-- **Windows 10/11** (preview; shares the signed-in user's desktop), in PowerShell:
+```sh
+sudo apt install gnome-shell pipewire wireplumber dbus-daemon ffmpeg libopus0
+chmod +x glidedesk-host-linux-x86_64-ubuntu26.04 glidedesk-session.sh
+export GLIDEDESK_PASSWORD='choose-a-password'      # clients log in with your Linux user name and this
+./glidedesk-session.sh -- ./glidedesk-host-linux-x86_64-ubuntu26.04 serve --gamestream
+sudo ufw allow 3389/tcp && sudo ufw allow 3390 && sudo ufw allow 3391   # if ufw is on
+```
 
-  ```powershell
-  $env:GLIDEDESK_PASSWORD = 'choose-a-password'
-  .\glidedesk-host-windows-x86_64.exe serve --bind 0.0.0.0:3392 --gamestream
-  ```
+**Linux**, with the system (each user logs in with their **own Linux user name and
+password** and gets a GNOME session of their own, kept when they disconnect; glidedesk
+clients only, see [As a system service](#as-a-system-service-preview-native-protocol-only)):
 
-  Windows asks to allow it through the firewall: allow it. (3389 is Windows' own Remote
-  Desktop, hence 3392.)
+```sh
+tar xf glidedesk-service-linux.tar.gz          # systemd/ and pam.d/
+sudo install glidedesk-host-linux-x86_64-ubuntu26.04 /usr/local/bin/glidedesk-host
+sudo install glidedesk-session.sh /usr/local/bin/
+sudo cp systemd/*.service /etc/systemd/system/ && sudo cp pam.d/* /etc/pam.d/
+sudo systemctl daemon-reload && sudo systemctl enable --now glidedesk
+```
+
+**Windows**, by hand (shares the signed-in user's desktop; clients log in with the Windows
+user name and this password), in PowerShell:
+
+```powershell
+$env:GLIDEDESK_PASSWORD = 'choose-a-password'
+.\glidedesk-host-windows-x86_64.exe serve --bind 0.0.0.0:3392 --gamestream
+```
+
+Windows asks to allow it through the firewall: allow it. (3389 is Windows' own Remote
+Desktop, hence 3392.)
+
+**Windows**, with the system: put the `.exe` where it will stay (the service runs it from
+there), then from an **administrator** PowerShell:
+
+```powershell
+.\glidedesk-host-windows-x86_64.exe service install -- serve --user <you> --password 'choose-a-password' --bind 0.0.0.0:3392 --gamestream
+New-NetFirewallRule -DisplayName glidedesk -Direction Inbound -Action Allow -Program (Resolve-Path .\glidedesk-host-windows-x86_64.exe).Path
+```
+
+Add `--virtual-display` to serve a monitor of the client's size (needs the SudoVDA driver,
+see [Virtual display](#virtual-display-the-clients-size-a-pc-without-a-monitor)); `service
+uninstall` removes it.
+
+**Android phone**: install `glidedesk-android.apk`, open **glidedesk server** (its second
+icon), set a user name and password, choose Shizuku, the ADB helper or screen capture, and
+press **Start** ([details](#serving-an-android-phones-own-screen-preview)).
 
 `--gamestream` is only needed for Moonlight; for Moonlight also open 47984, 47989 and
 48010/tcp and 47998-48000/udp.
@@ -101,12 +138,15 @@ log in with the server's user name and the password you give the server.
 | Linux | `glidedesk-linux-x86_64-ubuntu24.04` or `-ubuntu26.04` | `glidedesk <server> --user <user>` |
 | Linux | FreeRDP / Remmina | `xfreerdp3 /v:<server> /u:<user> /dynamic-resolution` |
 | Android | `glidedesk-android.apk` | install, type server, user and password, **Low latency** |
+| Termux (Android) | `glidedesk-x11-termux-aarch64` | `glidedesk-x11 --user <user> <server>` in termux-x11 ([details](#termux-android-with-termux-x11)) |
 | macOS, iOS, Android | Microsoft's Windows App (RDP) | add the server as a PC |
 | Any device with a browser | nothing to install | `https://<server>:3390` |
 | Nintendo Switch, TVs, iOS, macOS, Android | Moonlight (server with `--gamestream`) | add the server, then on the server: `glidedesk-host pair <PIN>` (with `GLIDEDESK_PASSWORD` set) |
 
-The first time, accept the server's self-signed certificate (the glidedesk clients show its
-fingerprint). The details of every server and client follow below.
+A Linux server started as a system service, and an Android phone, take only the glidedesk
+clients (Windows, Linux, Android and Termux apps), not RDP, browsers or Moonlight. The first time, accept
+the server's self-signed certificate (the glidedesk clients show its fingerprint). The details
+of every server and client follow below.
 
 ## Which client?
 
@@ -136,6 +176,7 @@ Prebuilt binaries are on the [releases page](https://github.com/PabloSoage/glide
 | `glidedesk-host-linux-x86_64-ubuntu24.04` | the server for Ubuntu 24.04 (GNOME 46, FFmpeg 6), x86-64 |
 | `glidedesk-host-linux-x86_64-ubuntu26.04` | the server for Ubuntu 26.04 (GNOME 50, FFmpeg 8), x86-64 |
 | `glidedesk-session.sh` | starts the headless GNOME session the server runs in |
+| `glidedesk-service-linux.tar.gz` | the systemd units and PAM files to run the Linux server as a system service |
 | `glidedesk-host-windows-x86_64.exe` | the server for Windows 10/11 (preview: shares the signed-in user's desktop) |
 | `glidedesk-windows-x86_64.exe` | desktop client for Windows |
 | `glidedesk-linux-x86_64-ubuntu24.04`, `glidedesk-linux-x86_64-ubuntu26.04` | desktop client for Linux (Wayland or X11; uses the system FFmpeg: 6 on 24.04, 8 on 26.04) |
@@ -277,12 +318,15 @@ each user gets a headless GNOME session of their own, started on their first log
 when they disconnect (the next login takes it over). As root:
 
 ```sh
-install glidedesk-host /usr/local/bin/
-install scripts/dev-session.sh /usr/local/bin/glidedesk-session.sh   # the release's glidedesk-session.sh
-cp scripts/systemd/glidedesk.service scripts/systemd/glidedesk-session@.service /etc/systemd/system/
-cp scripts/pam.d/glidedesk scripts/pam.d/glidedesk-session /etc/pam.d/   # Fedora, Arch: see the files
+tar xf glidedesk-service-linux.tar.gz        # from the release (scripts/systemd and scripts/pam.d here)
+install glidedesk-host-linux-x86_64-ubuntu26.04 /usr/local/bin/glidedesk-host
+install glidedesk-session.sh /usr/local/bin/  # scripts/dev-session.sh when built from source
+cp systemd/*.service /etc/systemd/system/
+cp pam.d/* /etc/pam.d/                        # Fedora, Arch: see the files
 systemctl daemon-reload && systemctl enable --now glidedesk
 ```
+
+To remove it: `systemctl disable --now glidedesk`, then delete those files.
 
 The daemon listens on 3391 (TCP and UDP) and checks passwords through PAM; system accounts
 (below uid 1000) and root cannot log in. A session runs as
