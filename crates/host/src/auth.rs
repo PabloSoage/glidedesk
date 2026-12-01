@@ -19,11 +19,6 @@ pub fn use_system_accounts(user: String) {
     let _ = SYSTEM_USER.set(user);
 }
 
-/// Logins are checked against the system's accounts.
-pub fn system_accounts() -> bool {
-    SYSTEM_USER.get().is_some()
-}
-
 /// Whether `user` and `password` are the expected ones, in time that does not depend on how
 /// much of them matches (both sides are hashed to the same length first).
 ///

@@ -498,6 +498,8 @@ impl Server {
             let shared = Arc::clone(&self.shared);
             tokio::spawn(audio_task(shared, audio));
         }
+        // A single arm on Windows: the handover exists on Linux only.
+        #[allow(clippy::infallible_destructuring_match)]
         let tcp = match self.listener {
             Listener::Tcp(tcp) => tcp,
             #[cfg(target_os = "linux")]
@@ -749,7 +751,9 @@ where
         .as_ref()
         .filter(|_| version >= 4)
         .and_then(|c| c.subscribe_files());
-    let offered: Arc<Mutex<Option<(u32, Arc<files::Offer>)>>> = Arc::default();
+    // The offer on the table and its number.
+    type Offered = Option<(u32, Arc<files::Offer>)>;
+    let offered: Arc<Mutex<Offered>> = Arc::default();
     let offering = Arc::clone(&offered);
     let opened: Arc<Mutex<Option<String>>> = Arc::default();
     let mut app_exits = front.apps.subscribe();

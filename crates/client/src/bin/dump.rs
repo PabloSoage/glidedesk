@@ -41,6 +41,18 @@ struct Args {
     resize: Option<String>,
     #[arg(long, default_value = "glidedesk-dump.h264")]
     out: std::path::PathBuf,
+    /// With --native: ask for this many monitors of the size above, side by side; the video
+    /// of monitor N (not 0) goes to `<out>.monN.h264`.
+    #[arg(long, default_value_t = 1)]
+    monitors: u8,
+}
+
+/// The video of one monitor other than monitor 0.
+#[derive(Default)]
+struct MonitorFile {
+    file: Option<std::fs::File>,
+    frames: u64,
+    resets: Vec<(u32, u32)>,
 }
 
 struct FileSink {
@@ -48,9 +60,35 @@ struct FileSink {
     frames: u64,
     bytes: u64,
     resets: Vec<(u32, u32)>,
+    out: std::path::PathBuf,
+    layout: Vec<glidedesk_proto::Monitor>,
+    others: std::collections::BTreeMap<u8, MonitorFile>,
 }
 
 impl VideoSink for FileSink {
+    fn layout(&mut self, monitors: &[glidedesk_proto::Monitor]) {
+        eprintln!("layout {monitors:?}");
+        self.layout = monitors.to_vec();
+    }
+    fn reset_monitor(&mut self, monitor: u8, width: u32, height: u32, codec: VideoCodec) {
+        eprintln!("reset monitor {monitor} {width}x{height} {codec:?}");
+        let out = &self.out;
+        let m = self.others.entry(monitor).or_default();
+        m.resets.push((width, height));
+        if m.file.is_none() {
+            let mut path = out.clone().into_os_string();
+            path.push(format!(".mon{monitor}.h264"));
+            m.file = std::fs::File::create(path).ok();
+        }
+    }
+    fn frame_monitor(&mut self, monitor: u8, data: &[u8]) {
+        let m = self.others.entry(monitor).or_default();
+        m.frames += 1;
+        self.bytes += data.len() as u64;
+        if let Some(f) = m.file.as_mut() {
+            let _ = f.write_all(data);
+        }
+    }
     fn reset(&mut self, width: u32, height: u32, codec: VideoCodec) {
         self.resets.push((width, height));
         eprintln!("reset {width}x{height} {codec:?}");
@@ -76,7 +114,25 @@ async fn main() -> Result<()> {
         frames: 0,
         bytes: 0,
         resets: Vec::new(),
+        out: a.out.clone(),
+        layout: Vec::new(),
+        others: Default::default(),
     }));
+    let monitors = if a.monitors > 1 {
+        (0..a.monitors)
+            .map(|id| glidedesk_proto::Monitor {
+                id,
+                x: i32::from(id) * i32::from(a.width),
+                y: 0,
+                width: a.width,
+                height: a.height,
+                refresh: 60,
+                primary: id == 0,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let shared: glidedesk_client::gfx::SharedSink = sink.clone();
     let session = if a.native {
@@ -95,7 +151,7 @@ async fn main() -> Result<()> {
             refresh: 60,
             trust: Default::default(),
             app: a.app,
-            monitors: Vec::new(),
+            monitors,
         };
         tokio::spawn(async move {
             glidedesk_client::native::run(opts, shared, rx)
@@ -149,5 +205,11 @@ async fn main() -> Result<()> {
         s.resets,
         a.out.display()
     );
+    if !s.layout.is_empty() {
+        println!("layout {} monitors", s.layout.len());
+    }
+    for (id, m) in &s.others {
+        println!("monitor {id}: frames {}, resets {:?}", m.frames, m.resets);
+    }
     Ok(())
 }

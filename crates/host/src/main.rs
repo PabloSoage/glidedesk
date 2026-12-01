@@ -2,6 +2,10 @@
 // GNOME-only test commands unused.
 #![cfg_attr(not(feature = "gnome"), allow(dead_code, unused_imports))]
 
+// A host needs a desktop to serve: GNOME or an X11 display on Linux, the console on Windows.
+#[cfg(not(any(feature = "gnome", feature = "x11", target_os = "windows")))]
+compile_error!("glidedesk-host needs the `gnome` or the `x11` feature on this platform");
+
 mod apps;
 #[cfg(feature = "gnome")]
 mod audio;
@@ -84,6 +88,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once: the size of `Serve` does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Serve the session over RDP and the native protocol.

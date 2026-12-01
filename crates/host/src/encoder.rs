@@ -123,6 +123,7 @@ pub trait Backend: Send {
         None
     }
     /// The encoder takes the desktop as Direct3D 11 textures (AMF, QSV on Windows).
+    #[cfg(target_os = "windows")]
     fn d3d11_input(&self) -> bool {
         false
     }
@@ -396,8 +397,9 @@ impl Backend for Ffmpeg {
         (self.kind == Kind::Vaapi).then(|| self.device.clone())
     }
 
+    #[cfg(target_os = "windows")]
     fn d3d11_input(&self) -> bool {
-        cfg!(target_os = "windows") && matches!(self.kind, Kind::Amf | Kind::Qsv)
+        matches!(self.kind, Kind::Amf | Kind::Qsv)
     }
 
     fn request_keyframe(&mut self) {
