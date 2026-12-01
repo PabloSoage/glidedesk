@@ -41,7 +41,7 @@ flowchart LR
     enc["Hardware encoder<br>NVENC, VA-API, AMF, Quick Sync<br>x264 without a GPU"]
     rdp["RDP<br>3389/tcp"]
     nat["glidedesk protocol<br>3391, video over UDP + FEC"]
-    web["Web, WebRTC<br>3390, Linux server"]
+    web["Web, WebRTC<br>3390"]
     gs["Moonlight, GameStream<br>47984-48010"]
     desk --> cap --> enc
     enc --> rdp & nat & web & gs
@@ -102,7 +102,7 @@ log in with the server's user name and the password you give the server.
 | Linux | FreeRDP / Remmina | `xfreerdp3 /v:<server> /u:<user> /dynamic-resolution` |
 | Android | `glidedesk-android.apk` | install, type server, user and password, **Low latency** |
 | macOS, iOS, Android | Microsoft's Windows App (RDP) | add the server as a PC |
-| Any device with a browser | nothing to install (Linux server) | `https://<server>:3390` |
+| Any device with a browser | nothing to install | `https://<server>:3390` |
 | Nintendo Switch, TVs, iOS, macOS, Android | Moonlight (server with `--gamestream`) | add the server, then on the server: `glidedesk-host pair <PIN>` (with `GLIDEDESK_PASSWORD` set) |
 
 The first time, accept the server's self-signed certificate (the glidedesk clients show its
@@ -433,15 +433,14 @@ The server also runs on Windows 10/11 and shares the desktop of the signed-in us
 Duplication for the picture, NVENC, Quick Sync or AMF for the video (x264 without them), the
 default output for sound, the clipboard (text and, with RDP clients, files), Moonlight with `--gamestream` and gamepads through ViGEmBus. When the desktop is drawn on the NVENC GPU
 (also inside a Remote Desktop session on Windows Server with an NVIDIA GPU), frames go to the
-encoder without leaving the GPU. Clients connect with the native protocol or RDP; the web
-client is not there yet.
+encoder without leaving the GPU. Clients connect with the native protocol, RDP or a browser (`https://<PC>:3390`).
 
 ```powershell
 $env:GLIDEDESK_PASSWORD = '...'
 glidedesk-host serve --bind 0.0.0.0:3392    # 3389 belongs to Windows' own Remote Desktop
 ```
 
-The user name is the Windows one. Allow the program in the firewall (3391 TCP and UDP, and
+The user name is the Windows one. Allow the program in the firewall (3391 TCP and UDP, 3390 TCP and UDP for browsers, and
 the RDP port). Run like this it is an ordinary program: it cannot see or drive the lock screen
 or UAC prompts (run it as a service for that, below), and without `--virtual-display` the
 desktop keeps the monitor's size (with several monitors, the primary one is shared) and the
