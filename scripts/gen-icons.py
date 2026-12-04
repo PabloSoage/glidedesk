@@ -32,7 +32,14 @@ def render(size: int) -> Image.Image:
 def main() -> None:
     sizes = [16, 24, 32, 48, 64, 128, 256]
     images = [render(s) for s in sizes]
-    images[-1].save(LOGO / "glidedesk.ico", sizes=[(s, s) for s in sizes], append_images=images[:-1])
+    # BMP entries: the shell (taskbar, Explorer at small sizes) does not take PNG-compressed
+    # entries below 256 px everywhere.
+    images[-1].save(
+        LOGO / "glidedesk.ico",
+        sizes=[(s, s) for s in sizes],
+        append_images=images[:-1],
+        bitmap_format="bmp",
+    )
     (LOGO / "glidedesk-64.rgba").write_bytes(render(64).tobytes())
     render(512).save(LOGO / "glidedesk-512.png", optimize=True)
 

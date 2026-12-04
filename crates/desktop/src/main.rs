@@ -37,7 +37,7 @@ use glidedesk_client::trust::{self, Trust};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize, Size};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
@@ -395,7 +395,8 @@ impl App {
         monitor: u8,
         m: &MonitorHandle,
     ) -> Result<Screen> {
-        let attrs = Window::default_attributes()
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
             .with_title(format!(
                 "glidedesk - {} ({})",
                 self.args.host.as_deref().unwrap_or_default(),
@@ -405,6 +406,11 @@ impl App {
             .with_position(m.position())
             .with_inner_size(m.size())
             .with_fullscreen(Some(Fullscreen::Borderless(Some(m.clone()))));
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs.with_taskbar_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok());
+        }
         let window = Arc::new(el.create_window(attrs)?);
         let instance = self
             .instance
@@ -582,7 +588,8 @@ impl ApplicationHandler<Event> for App {
         }
         let is_launcher = self.args.host.is_none();
         let (win_w, win_h, title) = if is_launcher {
-            (520, 480, "glidedesk".to_string())
+            // Logical: on a scaled screen the fields would not fit 520x480 real pixels.
+            (560, 480, "glidedesk".to_string())
         } else {
             (
                 self.args.width,
@@ -596,7 +603,11 @@ impl ApplicationHandler<Event> for App {
         let mut attrs = Window::default_attributes()
             .with_title(title)
             .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok())
-            .with_inner_size(PhysicalSize::new(win_w, win_h));
+            .with_inner_size(if is_launcher {
+                Size::from(LogicalSize::new(win_w, win_h))
+            } else {
+                Size::from(PhysicalSize::new(win_w, win_h))
+            });
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;

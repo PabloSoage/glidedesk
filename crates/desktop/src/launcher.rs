@@ -683,7 +683,7 @@ impl LauncherState {
         let l = &mut self.launcher;
 
         let full_output = self.egui_state.egui_ctx().run_ui(input, |ui| {
-            action = render_ui(l, ui);
+            egui::CentralPanel::default().show(ui, |ui| action = render_ui(l, ui));
         });
 
         self.egui_state

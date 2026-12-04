@@ -1569,6 +1569,7 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
+ "epaint_default_fonts",
  "font-types",
  "harfrust",
  "log",
@@ -1583,6 +1584,12 @@ dependencies = [
  "unicode-segmentation",
  "vello_cpu",
 ]
+
+[[package]]
+name = "epaint_default_fonts"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
 
 [[package]]
 name = "equivalent"
@@ -1949,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-android"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "glidedesk-client",
@@ -1969,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-client"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1999,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-desktop"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2027,7 +2034,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-host"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -2079,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-probe"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2088,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-proto"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.3.4",
@@ -2102,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-x11"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3611,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "nvenc-sys"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bindgen 0.73.2",
 ]
