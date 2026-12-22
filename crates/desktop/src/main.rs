@@ -23,6 +23,8 @@ mod linux;
 mod platform;
 mod profile;
 mod render;
+#[cfg(windows)]
+mod shared;
 mod video;
 
 use std::collections::HashSet;

@@ -31,6 +31,9 @@ pub enum Chroma {
     Nv12 { uv: Vec<u8>, stride: u32 },
     /// 4:4:4: U and V planes as large as the Y plane, `stride` bytes per row each.
     Planar { u: Vec<u8>, v: Vec<u8>, stride: u32 },
+    /// The whole picture is an NV12 texture on the GPU (`y` is empty).
+    #[cfg(windows)]
+    Shared(Arc<crate::shared::Shared>),
 }
 
 /// What the session hands to the window besides pictures.

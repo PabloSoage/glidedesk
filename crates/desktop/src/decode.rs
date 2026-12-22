@@ -1,7 +1,8 @@
 //! Video decoding through FFmpeg: the GPU's decoder where there is one (D3D11VA on Windows:
 //! NVIDIA, AMD and Intel alike; VA-API, then NVDEC, on Linux), FFmpeg's own software
 //! decoders otherwise. H.264 and HEVC, 4:2:0 and (HEVC Range Extensions) 4:4:4. Decoded
-//! pictures come back in system memory for the renderer: NV12, or planar 4:4:4. (FFmpeg 8
+//! pictures come back in system memory for the renderer: NV12, or planar 4:4:4; on Windows,
+//! 4:2:0 ones stay on the GPU when the window is drawn by the same one ([`crate::shared`]). (FFmpeg 8
 //! decodes HEVC 4:4:4 on VA-API and NVDEC, not D3D11VA: on Windows it falls back to
 //! software.)
 //!
@@ -33,7 +34,7 @@ pub fn use_gpu(vendor: u32) {
 /// What `av_hwdevice_ctx_create` gets to open the `--gpu` one.
 #[derive(Default)]
 struct DeviceArgs {
-    /// The device string (VA-API: a render node).
+    /// The device string (VA-API: a render node; D3D11VA: the number of a GPU).
     node: Option<CString>,
     /// D3D11VA's `vendor_id` option.
     vendor_id: Option<String>,
@@ -41,6 +42,17 @@ struct DeviceArgs {
 
 /// `None` when that kind of decoder cannot run on the `--gpu` one.
 fn device_for(ty: ff::AVHWDeviceType) -> Option<DeviceArgs> {
+    // On the window's GPU unless told otherwise: pictures then stay there.
+    #[cfg(windows)]
+    if GPU.get().is_none()
+        && ty == ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA
+        && let Some(adapter) = crate::shared::window_adapter()
+    {
+        return Some(DeviceArgs {
+            node: CString::new(adapter.to_string()).ok(),
+            ..DeviceArgs::default()
+        });
+    }
     let Some(&vendor) = GPU.get() else {
         return Some(DeviceArgs::default());
     };
@@ -108,6 +120,9 @@ pub struct Decoder {
     sw: *mut ff::AVFrame,
     /// The hardware decoder set up for this stream, if any.
     hardware: Option<&'static str>,
+    /// The textures shared with the window.
+    #[cfg(windows)]
+    pool: Option<crate::shared::Pool>,
 }
 
 // The FFmpeg objects are only used from the thread that owns the decoder.
@@ -178,6 +193,8 @@ impl Decoder {
                 frame: ff::av_frame_alloc(),
                 sw: ff::av_frame_alloc(),
                 hardware: None,
+                #[cfg(windows)]
+                pool: None,
             };
             let c = &mut *this.ctx;
             c.flags |= ff::AV_CODEC_FLAG_LOW_DELAY as i32;
@@ -270,6 +287,29 @@ impl Decoder {
                     bail!("decoding: {}", averror(e));
                 }
                 let hw = !(*self.frame).hw_frames_ctx.is_null();
+                #[cfg(windows)]
+                if hw {
+                    match crate::shared::share(&mut self.pool, &*self.frame) {
+                        Ok(Some(shared)) => {
+                            let picture = Picture {
+                                width: (*self.frame).width as u32,
+                                height: (*self.frame).height as u32,
+                                y: Vec::new(),
+                                y_stride: 0,
+                                chroma: Chroma::Shared(shared),
+                                received,
+                            };
+                            out = Some((picture, hw));
+                            ff::av_frame_unref(self.frame);
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            info!(error = format!("{e:#}"), "Copying pictures through memory");
+                            crate::shared::disable();
+                        }
+                    }
+                }
                 let src = if hw {
                     ff::av_frame_unref(self.sw);
                     // The GPU's own layout: NV12 for 4:2:0; planar (NVDEC, some VA-API

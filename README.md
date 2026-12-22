@@ -682,8 +682,7 @@ scripts\build-windows.ps1
 # Server, Windows: the same, with FFmpeg's encoders (the "host" feature of vcpkg.json).
 scripts\build-windows.ps1 --host
 # VR (both sides), Windows: target\release\glidedesk-vr\
-pwsh scripts/build-windows.ps1 --vr
-
+scripts\build-windows.ps1 --vr
 # Termux client, cross-compiled:
 cargo ndk -t arm64-v8a build --release -p glidedesk-x11
 # Android app (Gradle; builds the Rust core with cargo-ndk):

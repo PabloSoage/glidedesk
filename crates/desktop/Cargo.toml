@@ -35,6 +35,15 @@ egui-wgpu = { version = "0.37", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # FFmpeg linked in (vcpkg.json; scripts/build-windows.ps1): one .exe, nothing to install.
 ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "static"] }
+# Direct3D 11 to 12 without copies (shared.rs): the same version as wgpu's.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
