@@ -7,6 +7,7 @@
 #   scripts\build-windows.ps1            # release build: target\release\glidedesk.exe
 #   scripts\build-windows.ps1 --debug    # (any other arguments go to cargo)
 #   scripts\build-windows.ps1 --host     # target\release\glidedesk-host.exe
+#   scripts\build-windows.ps1 --vr       # target\release\glidedesk-vr\ (program and SteamVR driver)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
@@ -38,7 +39,8 @@ if (-not (Get-Command cmake -ErrorAction SilentlyContinue) -and -not $env:CMAKE)
 }
 # The host (--host) needs FFmpeg's encoders too: the manifest's "host" feature, installed apart.
 $hostBuild = $args -contains '--host'
-$rest = $args | Where-Object { $_ -ne '--host' }
+$vrBuild = $args -contains '--vr'
+$rest = $args | Where-Object { $_ -notin '--host', '--vr' }
 $installRoot = if ($hostBuild) { "$repo\vcpkg_installed_host" } else { "$repo\vcpkg_installed" }
 [string[]]$features = if ($hostBuild) { '--x-feature=host' } else { @() }
 & $vcpkg install --triplet $triplet --x-manifest-root=$repo --x-install-root=$installRoot @features
@@ -52,6 +54,19 @@ if ($hostBuild) {
     $env:OPENSSL_DIR = "$installRoot\$triplet"
     $env:OPENSSL_STATIC = '1'
     cargo build -p glidedesk-host --no-default-features --features web @cargoArgs
+} elseif ($vrBuild) {
+    cargo build -p glidedesk-vr -p glidedesk-vr-host @cargoArgs
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    # As it is shipped: the program, and next to it the driver that "host install" copies.
+    $profileDir = if ($cargoArgs -contains '--release') { 'release' } else { 'debug' }
+    $out = "$repo\target\$profileDir"
+    $package = "$out\glidedesk-vr"
+    $driver = "$package\driver\glidedesk"
+    New-Item -ItemType Directory -Force "$driver\bin\win64" | Out-Null
+    Copy-Item "$out\glidedesk-vr.exe" $package
+    Copy-Item "$out\driver_glidedesk.dll" "$driver\bin\win64"
+    Copy-Item -Recurse -Force "$repo\crates\vr-host\driver\*" $driver
+    Write-Host "Packaged in $package"
 } else {
     cargo build -p glidedesk-desktop @cargoArgs
 }

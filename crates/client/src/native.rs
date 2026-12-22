@@ -342,22 +342,21 @@ fn newest_version(reason: &str) -> Option<u32> {
 }
 
 /// One connection, speaking protocol `version`.
-async fn session(
-    opts: &NativeOptions,
-    sink: &SharedSink,
-    input: &mut mpsc::UnboundedReceiver<Input>,
-    version: u32,
-) -> Result<[u8; 32]> {
-    let invalidation = version >= 2;
-    let tcp = TcpStream::connect((opts.host.as_str(), opts.port))
+/// A TLS connection to a glidedesk server, its address, and the fingerprint of its
+/// certificate (which `trust` accepted).
+pub async fn connect_tls(
+    host: &str,
+    port: u16,
+    trust: &crate::trust::Trust,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, SocketAddr, [u8; 32])> {
+    let tcp = TcpStream::connect((host, port))
         .await
-        .with_context(|| format!("connecting to {}:{}", opts.host, opts.port))?;
+        .with_context(|| format!("connecting to {host}:{port}"))?;
     tcp.set_nodelay(true)?;
-    let server: SocketAddr = tcp.peer_addr()?;
-
+    let server = tcp.peer_addr()?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let pin = Arc::new(Pin {
-        trust: opts.trust.clone(),
+        trust: trust.clone(),
         seen: std::sync::Mutex::new(None),
         provider: Arc::clone(&provider),
     });
@@ -372,6 +371,17 @@ async fn session(
         .await
         .context("TLS handshake")?;
     let fingerprint = pin.seen.lock().unwrap().context("no server certificate")?;
+    Ok((tls, server, fingerprint))
+}
+
+async fn session(
+    opts: &NativeOptions,
+    sink: &SharedSink,
+    input: &mut mpsc::UnboundedReceiver<Input>,
+    version: u32,
+) -> Result<[u8; 32]> {
+    let invalidation = version >= 2;
+    let (tls, server, fingerprint) = connect_tls(&opts.host, opts.port, &opts.trust).await?;
     let (mut rd, mut wr) = tokio::io::split(tls);
 
     glidedesk_proto::write_msg(

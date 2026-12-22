@@ -1,0 +1,6 @@
+{
+	"driver_glidedesk": {
+		"enable": true,
+		"loadPriority": 100
+	}
+}

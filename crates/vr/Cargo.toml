@@ -1,0 +1,45 @@
+[package]
+name = "glidedesk-vr"
+description = "glidedesk VR: the headset on this computer, SteamVR's rendering on another"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "glidedesk-vr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+glidedesk-proto = { path = "../proto", features = ["ring"] }
+glidedesk-client = { path = "../client" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+glidedesk-vr-host = { path = "../vr-host" }
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "io-util"] }
+socket2 = { version = "0.6", features = ["all"] }
+ffmpeg-sys-next = { version = "8", default-features = false, features = ["avcodec", "static"] }
+libc = "0.2"
+cpal = "0.18"
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+hex = "0.4"
+rpassword = "7"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[build-dependencies]
+cc = "1"
+winresource = "0.1"
