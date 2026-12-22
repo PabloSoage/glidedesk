@@ -596,8 +596,10 @@ parity, and a lost frame does not need a keyframe.
 
 **Tested so far**: the whole path through the real SteamVR on one PC (RTX 5070 Ti rendering, a
 simulated headset decoding on an RTX 2060 SUPER, network over loopback), at 90 Hz through
-SteamVR and up to 144 Hz with the test picture. **Not yet**: a real headset, two computers, and
-decoding on integrated or laptop GPUs.
+SteamVR and up to 144 Hz with the test picture; and two PCs over gigabit Ethernet, with the
+simulated headset on a 2017 integrated GPU (Intel HD 630), up to 144 Hz with the test picture
+(22 to 31 ms from movement to picture). **Not yet**: a real headset, whose SteamVR also needs
+some of that GPU, and laptop GPUs.
 
 ## Over the Internet
 
