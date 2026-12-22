@@ -3,6 +3,7 @@
 | Component | Where | License |
 |---|---|---|
 | NVIDIA Video Codec SDK header `nvEncodeAPI.h` 13.0, from FFmpeg's [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) n13.0.19.0 | `crates/nvenc-sys/include/` | MIT (notice in the file) |
+| [OpenVR SDK](https://github.com/ValveSoftware/openvr) 2.18.4 headers | `third_party/openvr/` | BSD-3-Clause (`LICENSE` beside them) |
 | [IronRDP](https://github.com/Devolutions/IronRDP) | dependency | MIT or Apache-2.0 |
 | [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | dependency | MIT |
 | [zbus](https://github.com/dbus2/zbus) | dependency | MIT |

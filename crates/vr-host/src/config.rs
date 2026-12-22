@@ -38,8 +38,12 @@ impl Config {
 
     pub fn load() -> Result<Self> {
         let path = Self::path();
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {} (run: glidedesk-vr host install)", path.display()))?;
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "reading {} (run: glidedesk-vr host install)",
+                path.display()
+            )
+        })?;
         toml::from_str(&text).with_context(|| format!("in {}", path.display()))
     }
 
@@ -55,7 +59,13 @@ impl Config {
     pub fn set_password(&mut self, password: &str) {
         let salt: [u8; 16] = glidedesk_proto::random();
         let mut out = [0u8; 32];
-        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, password.as_bytes(), &mut out);
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            ROUNDS,
+            &salt,
+            password.as_bytes(),
+            &mut out,
+        );
         self.salt = hex::encode(salt);
         self.password = hex::encode(out);
     }
@@ -65,7 +75,14 @@ impl Config {
             return false;
         };
         !hash.is_empty()
-            && pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, password.as_bytes(), &hash).is_ok()
+            && pbkdf2::verify(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                ROUNDS,
+                &salt,
+                password.as_bytes(),
+                &hash,
+            )
+            .is_ok()
     }
 }
 

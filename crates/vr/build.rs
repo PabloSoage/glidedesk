@@ -18,7 +18,9 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon(ico);
     res.compile().expect("compiling the icon resource");
-    for lib in ["bcrypt", "ole32", "user32", "advapi32", "mfuuid", "strmiids"] {
+    for lib in [
+        "bcrypt", "ole32", "user32", "advapi32", "mfuuid", "strmiids",
+    ] {
         println!("cargo:rustc-link-lib={lib}");
     }
 }

@@ -202,10 +202,15 @@ fn c_text(s: &str) -> [c_char; 64] {
 /// `out` is a valid place for a [`GdHeadset`].
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gd_headset(out: *mut GdHeadset) {
-    let (headset, luid): (Arc<Headset>, u64) = HUB.get().map_or_else(Default::default, |h| {
-        (h.headset(), h.gpu.luid)
-    });
-    let hidden = |i: usize| (headset.eyes[i].hidden.as_ptr() as *const f32, headset.eyes[i].hidden.len() as u32);
+    let (headset, luid): (Arc<Headset>, u64) = HUB
+        .get()
+        .map_or_else(Default::default, |h| (h.headset(), h.gpu.luid));
+    let hidden = |i: usize| {
+        (
+            headset.eyes[i].hidden.as_ptr() as *const f32,
+            headset.eyes[i].hidden.len() as u32,
+        )
+    };
     // SAFETY: `out` is valid. The vertex pointers stay valid because every headset shown to
     // SteamVR is kept (Hub::headset), and there are only a few per session.
     unsafe {
@@ -217,7 +222,11 @@ unsafe extern "C" fn gd_headset(out: *mut GdHeadset) {
             ipd: headset.ipd,
             projection: [headset.eyes[0].projection, headset.eyes[1].projection],
             to_head: [headset.eyes[0].to_head, headset.eyes[1].to_head],
-            hidden: if HUB.get().is_some() { [hidden(0).0, hidden(1).0] } else { [std::ptr::null(); 2] },
+            hidden: if HUB.get().is_some() {
+                [hidden(0).0, hidden(1).0]
+            } else {
+                [std::ptr::null(); 2]
+            },
             hidden_vertices: [hidden(0).1, hidden(1).1],
             play_area: headset.play_area,
             adapter_luid: luid,
@@ -236,15 +245,24 @@ unsafe extern "C" fn gd_create_textures(
     samples: u32,
     out: *mut [u64; 3],
 ) -> bool {
-    guarded("create textures", |hub| match hub.gpu.create_set(pid, w, h, format, samples) {
-        Ok(handles) => {
-            // SAFETY: as promised by the caller.
-            unsafe { *out = handles };
-            true
-        }
-        Err(e) => {
-            error!(w, h, format, samples, error = format!("{e:#}"), "Creating shared textures failed");
-            false
+    guarded("create textures", |hub| {
+        match hub.gpu.create_set(pid, w, h, format, samples) {
+            Ok(handles) => {
+                // SAFETY: as promised by the caller.
+                unsafe { *out = handles };
+                true
+            }
+            Err(e) => {
+                error!(
+                    w,
+                    h,
+                    format,
+                    samples,
+                    error = format!("{e:#}"),
+                    "Creating shared textures failed"
+                );
+                false
+            }
         }
     })
 }

@@ -15,7 +15,7 @@ use glidedesk_proto::vr::{
 };
 use glidedesk_proto::{fec, link};
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::ffi;
 use crate::gpu::{Gpu, SLOTS, Slots};
@@ -91,10 +91,12 @@ impl Link {
 
     pub fn invalidate(&self, first: u32) {
         // The oldest one covers the rest.
-        let _ = self.lost.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
-            let newer = l != NONE && first.wrapping_sub(l as u32) < u32::MAX / 2;
-            (!newer).then_some(u64::from(first))
-        });
+        let _ = self
+            .lost
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
+                let newer = l != NONE && first.wrapping_sub(l as u32) < u32::MAX / 2;
+                (!newer).then_some(u64::from(first))
+            });
     }
 
     /// A second of the client's reception: sizes the parity and the bitrate.
@@ -113,7 +115,10 @@ impl Link {
         if next != now {
             self.bitrate.store(next, Ordering::Relaxed);
             if next < now {
-                info!(mbps = next / 1_000_000, lost, frames_lost, "Losses: lower bitrate");
+                info!(
+                    mbps = next / 1_000_000,
+                    lost, frames_lost, "Losses: lower bitrate"
+                );
             }
         }
     }
@@ -159,7 +164,12 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new(gpu: Arc<Gpu>, udp: UdpSocket, headset: Headset, send_mbps: u32) -> Result<Arc<Self>> {
+    pub fn new(
+        gpu: Arc<Gpu>,
+        udp: UdpSocket,
+        headset: Headset,
+        send_mbps: u32,
+    ) -> Result<Arc<Self>> {
         let headset = Arc::new(headset);
         let hub = Arc::new(Self {
             gpu,
@@ -236,7 +246,9 @@ impl Hub {
         *self.slots.lock().unwrap() = Some(slots);
         let old = self.link.lock().unwrap().replace(link);
         if let Some(old) = old {
-            let _ = old.control.send(ServerMsg::Denied("another headset connected".into()));
+            let _ = old
+                .control
+                .send(ServerMsg::Denied("another headset connected".into()));
         }
         Ok(())
     }
@@ -289,6 +301,9 @@ impl Hub {
                 arrived: Instant::now(),
             });
         }
+        if t.sample_us % 700_000 < 2500 {
+            debug!(worn = t.worn, hands = ?t.hands, "Tracking");
+        }
         ffi::head(&t.head, t.worn);
         for (i, h) in t.hands.iter().enumerate() {
             ffi::controller(i as u8, h.as_ref());
@@ -306,13 +321,19 @@ impl Hub {
 
     pub fn skeleton(&self, s: &Skeleton) {
         if s.bones.len() == vr::BONES {
+            trace!(hand = s.hand, bone = ?s.bones[7], "Skeleton");
             ffi::skeleton(s.hand, &s.bones);
         }
     }
 
     pub fn haptic(&self, hand: u8, seconds: f32, hz: f32, amplitude: f32) {
         if let Some(l) = self.link() {
-            let _ = l.control.send(ServerMsg::Haptic { hand, seconds, hz, amplitude });
+            let _ = l.control.send(ServerMsg::Haptic {
+                hand,
+                seconds,
+                hz,
+                amplitude,
+            });
         }
     }
 
@@ -323,10 +344,13 @@ impl Hub {
     /// The frame's layers are all here: draws them for the encoder.
     pub fn present(&self, sync: u64) {
         let layers = std::mem::take(&mut *self.layers.lock().unwrap());
-        let Some(first) = layers.first() else { return };
-        let watched = self.link().is_some_and(|l| l.peer.lock().unwrap().is_some());
+        let watched = self
+            .link()
+            .is_some_and(|l| l.peer.lock().unwrap().is_some());
         let slots = self.slots.lock().unwrap().clone();
-        let (true, Some(slots)) = (watched, slots) else {
+        let (Some(first), true, Some(slots)) = (layers.first(), watched, slots) else {
+            // SteamVR waits for its picture to be taken, even if nobody looks.
+            self.gpu.take(sync);
             return;
         };
         let header = self.header(first);
@@ -335,7 +359,9 @@ impl Hub {
             // taken that one by the time this is drawn, this one replaces it.
             let q = self.queue.lock().unwrap();
             let waiting = q.waiting.as_ref().map(|j| j.slot);
-            (0..SLOTS).find(|s| Some(*s) != q.encoding && Some(*s) != waiting).unwrap_or(0)
+            (0..SLOTS)
+                .find(|s| Some(*s) != q.encoding && Some(*s) != waiting)
+                .unwrap_or(0)
         };
         if let Err(e) = self.gpu.compose(sync, &layers, &slots, slot) {
             error!(error = format!("{e:#}"), "Composing a frame failed");
@@ -343,7 +369,15 @@ impl Hub {
         }
         let composed = Instant::now();
         let mut q = self.queue.lock().unwrap();
-        if q.waiting.replace(Job { slot, slots, header, composed }).is_some() {
+        if q.waiting
+            .replace(Job {
+                slot,
+                slots,
+                header,
+                composed,
+            })
+            .is_some()
+        {
             debug!("The encoder is behind: a frame was skipped");
         }
         self.work.notify_one();
@@ -353,7 +387,10 @@ impl Hub {
     fn header(&self, layer: &Layer) -> FrameHeader {
         let poses = self.poses.lock().unwrap();
         let far = |p: &[f32; 12]| -> f32 {
-            p.iter().zip(&layer.pose).map(|(a, b)| (a - b) * (a - b)).sum()
+            p.iter()
+                .zip(&layer.pose)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum()
         };
         let best = poses
             .iter()
@@ -382,7 +419,9 @@ impl Hub {
                 let q = self.queue.lock().unwrap();
                 let (mut q, _) = self
                     .work
-                    .wait_timeout_while(q, Duration::from_millis(500), |q| q.waiting.is_none() && !self.stopped())
+                    .wait_timeout_while(q, Duration::from_millis(500), |q| {
+                        q.waiting.is_none() && !self.stopped()
+                    })
                     .unwrap();
                 let job = q.waiting.take();
                 q.encoding = job.as_ref().map(|j| j.slot);
@@ -422,7 +461,13 @@ impl Hub {
         }
     }
 
-    fn encode(&self, encoder: &mut Encoder, link: &Link, job: &Job, frame_id: &mut u32) -> Result<()> {
+    fn encode(
+        &self,
+        encoder: &mut Encoder,
+        link: &Link,
+        job: &Job,
+        frame_id: &mut u32,
+    ) -> Result<()> {
         encoder.set_bitrate(link.bitrate.load(Ordering::Relaxed))?;
         let lost = link.lost.swap(NONE, Ordering::Relaxed);
         if lost != NONE {
@@ -466,7 +511,9 @@ impl Hub {
 
     pub fn send_audio(&self, seq: &mut u32, block: &[u8]) {
         let Some(link) = self.link() else { return };
-        let Some(peer) = *link.peer.lock().unwrap() else { return };
+        let Some(peer) = *link.peer.lock().unwrap() else {
+            return;
+        };
         for chunk in block.chunks(960) {
             *seq = seq.wrapping_add(1);
             link.send(&self.udp, peer, &fec::audio_packet(*seq, chunk));

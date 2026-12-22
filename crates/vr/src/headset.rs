@@ -42,8 +42,9 @@ pub struct Simulated {
     vsync: Mutex<Instant>,
 }
 
-/// Turn of the simulated right hand around its own x axis (rad/s).
+/// The simulated right hand turns around its own x axis (rad/s), which points here.
 pub const SPIN: f32 = 2.0;
+const YAW: f32 = 0.7;
 
 impl Simulated {
     pub fn new(refresh: f32) -> Self {
@@ -63,6 +64,16 @@ impl Simulated {
 fn turn(axis: [f32; 3], angle: f32) -> [f32; 4] {
     let (s, c) = (angle / 2.0).sin_cos();
     [c, axis[0] * s, axis[1] * s, axis[2] * s]
+}
+
+/// The turn `b` and then `a`.
+fn times(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
 }
 
 impl Device for Simulated {
@@ -89,9 +100,17 @@ impl Device for Simulated {
         let hand = |side: f32| Controller {
             pose: Pose {
                 position: [side * 0.25, 1.2 + 0.1 * (t * 2.0).sin(), -0.4],
-                rotation: turn([1.0, 0.0, 0.0], if side > 0.0 { t * SPIN } else { 0.0 }),
+                rotation: if side > 0.0 {
+                    times(turn([0.0, 1.0, 0.0], YAW), turn([1.0, 0.0, 0.0], t * SPIN))
+                } else {
+                    turn([1.0, 0.0, 0.0], 0.0)
+                },
                 velocity: [0.0, 0.2 * (t * 2.0).cos(), 0.0],
-                angular_velocity: [if side > 0.0 { SPIN } else { 0.0 }, 0.0, 0.0],
+                angular_velocity: if side > 0.0 {
+                    [SPIN * YAW.cos(), 0.0, -SPIN * YAW.sin()]
+                } else {
+                    [0.0; 3]
+                },
             },
             buttons: if now % 2.0 < 0.5 {
                 button::A | button::A_TOUCH

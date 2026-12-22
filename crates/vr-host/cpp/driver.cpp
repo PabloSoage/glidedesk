@@ -49,8 +49,18 @@ DriverPose_t make_pose(const GdPose *p, bool velocities)
 		d.vecPosition[i] = p->position[i];
 		if (velocities) {
 			d.vecVelocity[i] = p->velocity[i];
-			d.vecAngularVelocity[i] = p->angular_velocity[i];
 		}
+	}
+	if (velocities) {
+		// Applications get angular velocities along the room's axes, but drivers give them
+		// along the device's own: turned back by the inverse of the rotation.
+		const auto &q = d.qRotation;
+		const double x = -q.x, y = -q.y, z = -q.z;
+		const float *v = p->angular_velocity;
+		const double tx = 2 * (y * v[2] - z * v[1]), ty = 2 * (z * v[0] - x * v[2]), tz = 2 * (x * v[1] - y * v[0]);
+		d.vecAngularVelocity[0] = v[0] + q.w * tx + (y * tz - z * ty);
+		d.vecAngularVelocity[1] = v[1] + q.w * ty + (z * tx - x * tz);
+		d.vecAngularVelocity[2] = v[2] + q.w * tz + (x * ty - y * tx);
 	}
 	return d;
 }

@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+};
 use windows::core::{Interface, s};
 
 /// Decoded pictures in turns: shown, ready, being written, and one to spare.
@@ -51,7 +53,11 @@ impl Gpu {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let describe = |a: &IDXGIAdapter1| {
                 a.GetDesc1()
-                    .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned())
+                    .map(|d| {
+                        String::from_utf16_lossy(&d.Description)
+                            .trim_end_matches('\0')
+                            .to_owned()
+                    })
                     .unwrap_or_default()
             };
             let chosen = match adapter {
@@ -67,7 +73,11 @@ impl Gpu {
             let (mut device, mut context) = (None, None);
             D3D11CreateDevice(
                 chosen.as_ref().map(|a| a.cast()).transpose()?.as_ref(),
-                if chosen.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+                if chosen.is_some() {
+                    D3D_DRIVER_TYPE_UNKNOWN
+                } else {
+                    D3D_DRIVER_TYPE_HARDWARE
+                },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),
@@ -79,7 +89,9 @@ impl Gpu {
             .context("creating the Direct3D 11 device")?;
             let (device, context): (ID3D11Device, ID3D11DeviceContext) =
                 (device.context("no device")?, context.context("no context")?);
-            let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let _ = context
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true);
             let dxgi: IDXGIDevice = device.cast()?;
             let _ = dxgi.SetGPUThreadPriority(7);
             let used: IDXGIAdapter1 = dxgi.GetAdapter()?.cast()?;
@@ -112,9 +124,17 @@ impl Pictures {
     pub fn new(gpu: &Gpu, format: &VideoFormat) -> Result<Self> {
         let (w, h) = format.size();
         let (whole, y, uv) = if format.ten_bit {
-            (DXGI_FORMAT_P010, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+            (
+                DXGI_FORMAT_P010,
+                DXGI_FORMAT_R16_UNORM,
+                DXGI_FORMAT_R16G16_UNORM,
+            )
         } else {
-            (DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+            (
+                DXGI_FORMAT_NV12,
+                DXGI_FORMAT_R8_UNORM,
+                DXGI_FORMAT_R8G8_UNORM,
+            )
         };
         let make = || -> Result<Target> {
             // SAFETY: valid descriptions; the views name the two planes of the format.
@@ -127,7 +147,10 @@ impl Pictures {
                         MipLevels: 1,
                         ArraySize: 1,
                         Format: whole,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Usage: D3D11_USAGE_DEFAULT,
                         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                         ..Default::default()
@@ -144,14 +167,20 @@ impl Pictures {
                             Format: f,
                             ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
                             Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                                Texture2D: D3D11_TEX2D_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: 1,
+                                },
                             },
                         }),
                         Some(&mut v),
                     )?;
                     Ok(v)
                 };
-                Ok(Target { views: [view(y)?, view(uv)?], texture })
+                Ok(Target {
+                    views: [view(y)?, view(uv)?],
+                    texture,
+                })
             }
         };
         Ok(Self {
@@ -161,7 +190,9 @@ impl Pictures {
 
     /// One that is neither of `busy`.
     pub fn free(&self, busy: [Option<usize>; 2]) -> usize {
-        (0..PICTURES).find(|i| !busy.contains(&Some(*i))).unwrap_or(0)
+        (0..PICTURES)
+            .find(|i| !busy.contains(&Some(*i)))
+            .unwrap_or(0)
     }
 }
 
@@ -193,7 +224,10 @@ fn averror(e: i32) -> String {
 }
 
 /// Only the GPU will do: software decoding cannot keep up with a headset.
-unsafe extern "C" fn get_format(_: *mut ff::AVCodecContext, formats: *const ff::AVPixelFormat) -> ff::AVPixelFormat {
+unsafe extern "C" fn get_format(
+    _: *mut ff::AVCodecContext,
+    formats: *const ff::AVPixelFormat,
+) -> ff::AVPixelFormat {
     let mut p = formats;
     // SAFETY: FFmpeg passes a list ended by AV_PIX_FMT_NONE.
     unsafe {
@@ -210,7 +244,10 @@ unsafe extern "C" fn get_format(_: *mut ff::AVCodecContext, formats: *const ff::
 impl Decoder {
     pub fn new(gpu: &Gpu, format: &VideoFormat) -> Result<Self> {
         let mut done = None;
-        let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
         // SAFETY: valid arguments; the FFmpeg objects are owned by `this`.
         unsafe {
             gpu.device.CreateQuery(&desc, Some(&mut done))?;
@@ -309,7 +346,11 @@ impl Decoder {
             let mut finished = 0i32;
             let start = Instant::now();
             // (GetData succeeds with S_FALSE, and no data, until then.)
-            while c.GetData(&self.done, Some((&raw mut finished).cast()), 4, 0).is_err() || finished == 0 {
+            while c
+                .GetData(&self.done, Some((&raw mut finished).cast()), 4, 0)
+                .is_err()
+                || finished == 0
+            {
                 ensure!(start.elapsed().as_millis() < 500, "the GPU does not answer");
                 std::thread::sleep(std::time::Duration::from_micros(100));
             }
@@ -366,7 +407,10 @@ impl Renderer {
             compile(source, s!("pixel"), s!("ps_5_0"))?,
         );
         let split = |c: [f32; 8]| ([c[0], c[1], c[2], c[3]], [c[4], c[5], c[6], c[7]]);
-        let (l, r) = (split(format.x[0].constants()), split(format.x[1].constants()));
+        let (l, r) = (
+            split(format.x[0].constants()),
+            split(format.x[1].constants()),
+        );
         let (scale, chroma_zero) = if format.ten_bit {
             (1023.0 * 64.0 / 65535.0, 512.0 / 1023.0)
         } else {
@@ -391,7 +435,10 @@ impl Renderer {
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                     ..Default::default()
@@ -400,7 +447,8 @@ impl Renderer {
                 Some(&mut texture),
             )?;
             let texture = texture.context("no texture")?;
-            let (mut target, mut vertex, mut pixel, mut sampler, mut constants) = (None, None, None, None, None);
+            let (mut target, mut vertex, mut pixel, mut sampler, mut constants) =
+                (None, None, None, None, None);
             d.CreateRenderTargetView(&texture, None, Some(&mut target))?;
             d.CreateVertexShader(blob(&vs), None, Some(&mut vertex))?;
             d.CreatePixelShader(blob(&ps), None, Some(&mut pixel))?;
@@ -479,14 +527,26 @@ impl Renderer {
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let mut staging = None;
-            self.gpu.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            self.gpu
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.context("no texture")?;
             self.gpu.context.CopyResource(&staging, &self.texture);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            self.gpu
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             for y in 0..h {
-                let row = std::slice::from_raw_parts(map.pData.cast::<u8>().add(y * map.RowPitch as usize), w * 4);
-                out.extend(row.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
+                let row = std::slice::from_raw_parts(
+                    map.pData.cast::<u8>().add(y * map.RowPitch as usize),
+                    w * 4,
+                );
+                out.extend(
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|p| [p[0], p[1], p[2]]),
+                );
             }
             self.gpu.context.Unmap(&staging, 0);
         }

@@ -125,12 +125,19 @@ fn choose(wanted: &str) -> Result<IDXGIAdapter1> {
         let name = name.trim_end_matches('\0').to_owned();
         let fits = d.VendorId == NVIDIA && name.to_lowercase().contains(&wanted);
         names.push(name);
-        if fits && best.as_ref().is_none_or(|(m, _)| d.DedicatedVideoMemory > *m) {
+        if fits
+            && best
+                .as_ref()
+                .is_none_or(|(m, _)| d.DedicatedVideoMemory > *m)
+        {
             best = Some((d.DedicatedVideoMemory, a));
         }
     }
     best.map(|(_, a)| a).with_context(|| {
-        format!("no NVIDIA GPU matches {wanted:?} (this side encodes with NVENC); GPUs here: {}", names.join(", "))
+        format!(
+            "no NVIDIA GPU matches {wanted:?} (this side encodes with NVENC); GPUs here: {}",
+            names.join(", ")
+        )
     })
 }
 
@@ -138,21 +145,42 @@ fn choose(wanted: &str) -> Result<IDXGIAdapter1> {
 /// and whether they hold linear light.
 fn formats(f: DXGI_FORMAT) -> (DXGI_FORMAT, DXGI_FORMAT, bool) {
     match f {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS => {
-            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, false)
-        }
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS => {
-            (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, false)
-        }
-        DXGI_FORMAT_B8G8R8X8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB | DXGI_FORMAT_B8G8R8X8_TYPELESS => {
-            (DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM, false)
-        }
-        DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => {
-            (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM, false)
-        }
+        DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_TYPELESS => (
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            false,
+        ),
+        DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_TYPELESS => (
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            false,
+        ),
+        DXGI_FORMAT_B8G8R8X8_UNORM
+        | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8X8_TYPELESS => (
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            DXGI_FORMAT_B8G8R8X8_UNORM,
+            false,
+        ),
+        DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R10G10B10A2_TYPELESS => (
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            false,
+        ),
         DXGI_FORMAT_R16G16B16A16_TYPELESS => (f, DXGI_FORMAT_R16G16B16A16_FLOAT, true),
         DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT => (f, f, true),
         other => (other, other, false),
+    }
+}
+
+fn release(taken: Option<IDXGIKeyedMutex>) {
+    if let Some(m) = taken {
+        // SAFETY: acquired by this thread.
+        let _ = unsafe { m.ReleaseSync(0) };
     }
 }
 
@@ -178,7 +206,9 @@ impl Gpu {
             .context("creating the Direct3D 11 device")?;
             let (device, context) = (device.context("no device")?, context.context("no context")?);
             // SteamVR's threads draw while the encoder's thread encodes.
-            let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let _ = context
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true);
             if let Err(e) = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7) {
                 debug!(%e, "GPU thread priority not raised");
             }
@@ -224,9 +254,13 @@ impl Gpu {
             };
             let mut over = None;
             device.CreateBlendState(&blend, Some(&mut over))?;
-            info!(gpu = name.trim_end_matches('\0'), "Rendering and encoding GPU");
+            info!(
+                gpu = name.trim_end_matches('\0'),
+                "Rendering and encoding GPU"
+            );
             Ok(Arc::new(Self {
-                luid: u64::from(desc.AdapterLuid.LowPart) | (desc.AdapterLuid.HighPart as u64) << 32,
+                luid: u64::from(desc.AdapterLuid.LowPart)
+                    | (desc.AdapterLuid.HighPart as u64) << 32,
                 device,
                 context,
                 sets: Mutex::default(),
@@ -242,13 +276,25 @@ impl Gpu {
     }
 
     /// Three shared textures for an application to render into.
-    pub fn create_set(&self, pid: u32, w: u32, h: u32, format: u32, samples: u32) -> Result<[u64; 3]> {
+    pub fn create_set(
+        &self,
+        pid: u32,
+        w: u32,
+        h: u32,
+        format: u32,
+        samples: u32,
+    ) -> Result<[u64; 3]> {
         let (create, read, linear) = formats(DXGI_FORMAT(format as i32));
         let depth = matches!(
             create,
-            DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R24G8_TYPELESS
-                | DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM
-                | DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            DXGI_FORMAT_R32_TYPELESS
+                | DXGI_FORMAT_D32_FLOAT
+                | DXGI_FORMAT_R24G8_TYPELESS
+                | DXGI_FORMAT_D24_UNORM_S8_UINT
+                | DXGI_FORMAT_R16_TYPELESS
+                | DXGI_FORMAT_D16_UNORM
+                | DXGI_FORMAT_R32G8X24_TYPELESS
+                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
         );
         if depth {
             bail!("depth is not used");
@@ -259,7 +305,10 @@ impl Gpu {
             MipLevels: 1,
             ArraySize: 1,
             Format: create,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: samples.max(1), Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: samples.max(1),
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
             CPUAccessFlags: 0,
@@ -269,7 +318,10 @@ impl Gpu {
             Format: read,
             ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
             },
         };
         let mut handles = [0; 3];
@@ -282,7 +334,8 @@ impl Gpu {
                 let t = t.context("no texture")?;
                 *h = t.cast::<IDXGIResource>()?.GetSharedHandle()?.0 as u64;
                 let mut v = None;
-                self.device.CreateShaderResourceView(&t, Some(&view), Some(&mut v))?;
+                self.device
+                    .CreateShaderResourceView(&t, Some(&view), Some(&mut v))?;
                 views.push(v.context("no view")?);
             }
         }
@@ -298,7 +351,10 @@ impl Gpu {
     }
 
     pub fn destroy_set(&self, handle: u64) {
-        self.sets.lock().unwrap().retain(|s| !s.handles.contains(&handle));
+        self.sets
+            .lock()
+            .unwrap()
+            .retain(|s| !s.handles.contains(&handle));
     }
 
     pub fn destroy_process(&self, pid: u32) {
@@ -329,9 +385,17 @@ impl Gpu {
     pub fn slots(&self, format: &VideoFormat) -> Result<Slots> {
         let (w, h) = format.size();
         let (whole, y, uv) = if format.ten_bit {
-            (DXGI_FORMAT_P010, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+            (
+                DXGI_FORMAT_P010,
+                DXGI_FORMAT_R16_UNORM,
+                DXGI_FORMAT_R16G16_UNORM,
+            )
         } else {
-            (DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+            (
+                DXGI_FORMAT_NV12,
+                DXGI_FORMAT_R8_UNORM,
+                DXGI_FORMAT_R8G8_UNORM,
+            )
         };
         let make = || -> Result<Slot> {
             // SAFETY: valid descriptions; the views name the two planes of the format.
@@ -345,7 +409,10 @@ impl Gpu {
                             MipLevels: 1,
                             ArraySize: 1,
                             Format: whole,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
                             Usage: D3D11_USAGE_DEFAULT,
                             BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
                             ..Default::default()
@@ -368,7 +435,11 @@ impl Gpu {
                     )?;
                     v.context("no view")
                 };
-                Ok(Slot { luma: target(y)?, chroma: target(uv)?, texture })
+                Ok(Slot {
+                    luma: target(y)?,
+                    chroma: target(uv)?,
+                    texture,
+                })
             }
         };
         Ok(Slots {
@@ -382,11 +453,13 @@ impl Gpu {
     pub fn compose(&self, sync: u64, layers: &[Layer], slots: &Slots, slot: usize) -> Result<()> {
         let guard = self.acquire(sync);
         let r = self.draw(layers, slots, slot);
-        if let Some(m) = guard {
-            // SAFETY: acquired above on this thread.
-            let _ = unsafe { m.ReleaseSync(0) };
-        }
+        release(guard);
         r
+    }
+
+    /// Takes a frame from SteamVR without using it.
+    pub fn take(&self, sync: u64) {
+        release(self.acquire(sync));
     }
 
     fn acquire(&self, handle: u64) -> Option<IDXGIKeyedMutex> {
@@ -399,7 +472,10 @@ impl Gpu {
             None => {
                 let mut t: Option<ID3D11Texture2D> = None;
                 // SAFETY: a shared handle from SteamVR.
-                let r = unsafe { self.device.OpenSharedResource(HANDLE(handle as *mut _), &mut t) };
+                let r = unsafe {
+                    self.device
+                        .OpenSharedResource(HANDLE(handle as *mut _), &mut t)
+                };
                 let m = r.ok().and(t)?.cast::<IDXGIKeyedMutex>().ok()?;
                 if open.len() > 16 {
                     open.clear();
@@ -465,7 +541,10 @@ impl Gpu {
                     };
                     c.UpdateSubresource(&self.constants, 0, None, (&raw const p).cast(), 0, 0);
                     c.PSSetShaderResources(0, Some(&[Some(view.clone())]));
-                    for (rtv, shader, div) in [(&target.luma, &self.luma, 1.0), (&target.chroma, &self.chroma, 2.0)] {
+                    for (rtv, shader, div) in [
+                        (&target.luma, &self.luma, 1.0),
+                        (&target.chroma, &self.chroma, 2.0),
+                    ] {
                         c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                         c.RSSetViewports(Some(&[D3D11_VIEWPORT {
                             TopLeftX: eye as f32 * f.coded[0] as f32 / div,

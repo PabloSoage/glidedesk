@@ -48,7 +48,10 @@ fn identity(dir: &Path) -> Result<Identity> {
 pub fn fingerprint() -> Result<String> {
     let (certs, _) = identity(&config::dir())?;
     let cert = certs.first().context("empty certificate")?;
-    Ok(hex::encode(ring::digest::digest(&ring::digest::SHA256, cert)))
+    Ok(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        cert,
+    )))
 }
 
 fn tls(dir: &Path) -> Result<Arc<rustls::ServerConfig>> {
@@ -73,44 +76,57 @@ pub fn start() -> Result<Arc<Hub>> {
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
         let _ = s.set_send_buffer_size(4 << 20);
         let _ = s.set_recv_buffer_size(1 << 20);
-        s.bind(&bind.into()).with_context(|| format!("binding UDP {bind}"))?;
+        s.bind(&bind.into())
+            .with_context(|| format!("binding UDP {bind}"))?;
         UdpSocket::from(s)
     };
     udp.set_read_timeout(Some(Duration::from_millis(500)))?;
     let tcp = std::net::TcpListener::bind(bind).with_context(|| format!("binding TCP {bind}"))?;
     tcp.set_nonblocking(true)?;
     let gpu = Gpu::new(&config.gpu)?;
-    let hub = Hub::new(gpu, udp, config::load_headset(), config.send_mbps.unwrap_or(900))?;
+    let hub = Hub::new(
+        gpu,
+        udp,
+        config::load_headset(),
+        config.send_mbps.unwrap_or(900),
+    )?;
 
     let h = Arc::clone(&hub);
-    std::thread::Builder::new().name("vr-udp".into()).spawn(move || udp_loop(&h))?;
+    std::thread::Builder::new()
+        .name("vr-udp".into())
+        .spawn(move || udp_loop(&h))?;
     let h = Arc::clone(&hub);
-    std::thread::Builder::new().name("vr-control".into()).spawn(move || {
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(r) => r,
-            Err(e) => return warn!(%e, "No runtime"),
-        };
-        runtime.block_on(async {
-            let sound = crate::winaudio::start()
-                .inspect_err(|e| warn!(error = format!("{e:#}"), "No sound"))
-                .ok();
-            if let Some(s) = &sound {
-                tokio::spawn(sound_task(Arc::clone(&h), s.subscribe()));
-            }
-            tokio::select! {
-                r = accept_loop(&h, tcp, tls, config, sound.is_some()) => {
-                    if let Err(e) = r {
-                        warn!(error = format!("{e:#}"), "Not listening any more");
-                    }
+    std::thread::Builder::new()
+        .name("vr-control".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => return warn!(%e, "No runtime"),
+            };
+            runtime.block_on(async {
+                let sound = crate::winaudio::start()
+                    .inspect_err(|e| warn!(error = format!("{e:#}"), "No sound"))
+                    .ok();
+                if let Some(s) = &sound {
+                    tokio::spawn(sound_task(Arc::clone(&h), s.subscribe()));
                 }
-                () = async {
-                    while !h.stopped() {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::select! {
+                    r = accept_loop(&h, tcp, tls, config, sound.is_some()) => {
+                        if let Err(e) = r {
+                            warn!(error = format!("{e:#}"), "Not listening any more");
+                        }
                     }
-                } => {}
-            }
-        });
-    })?;
+                    () = async {
+                        while !h.stopped() {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    } => {}
+                }
+            });
+        })?;
     info!(%bind, "Waiting for the computer with the headset");
     Ok(hub)
 }
@@ -141,7 +157,9 @@ async fn accept_loop(
         let _ = stream.set_nodelay(true);
         let (hub, acceptor, shared) = (Arc::clone(hub), acceptor.clone(), Arc::clone(&shared));
         tokio::spawn(async move {
-            if let Err(e) = connection(&hub, stream, peer, &acceptor, &shared.0, &shared.1, audio).await {
+            if let Err(e) =
+                connection(&hub, stream, peer, &acceptor, &shared.0, &shared.1, audio).await
+            {
                 info!(%peer, reason = format!("{e:#}"), "Headset disconnected");
             }
         });
@@ -165,16 +183,28 @@ async fn connection(
     .await
     .context("no login in time")??;
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let ClientMsg::Hello { version, password, headset, stream } = hello else {
+    let ClientMsg::Hello {
+        version,
+        password,
+        headset,
+        stream,
+    } = hello
+    else {
         bail!("expected Hello");
     };
     let deny = if let Some(wait) = limiter.check(peer.ip()) {
-        Some(format!("too many failed attempts; try again in {:.0}s", wait.as_secs_f64().max(1.0)))
+        Some(format!(
+            "too many failed attempts; try again in {:.0}s",
+            wait.as_secs_f64().max(1.0)
+        ))
     } else if !config.check_password(&password) {
         limiter.record_failure(peer.ip());
         Some("wrong password".to_owned())
     } else if version != vr::VERSION {
-        Some(format!("VR protocol version {version}, this side has {}: update both", vr::VERSION))
+        Some(format!(
+            "VR protocol version {version}, this side has {}: update both",
+            vr::VERSION
+        ))
     } else {
         limiter.record_success(peer.ip());
         None
@@ -194,7 +224,16 @@ async fn connection(
     }
     info!(%peer, video = ?format.size(), picture = ?format.eye, refresh = headset.refresh, "Headset connected");
     let r = async {
-        write_msg(&mut wr, &ServerMsg::Welcome { key, token, video: format, audio }).await?;
+        write_msg(
+            &mut wr,
+            &ServerMsg::Welcome {
+                key,
+                token,
+                video: format,
+                audio,
+            },
+        )
+        .await?;
         let send = async {
             while let Some(m) = rx.recv().await {
                 let last = matches!(m, ServerMsg::Denied(_));
@@ -215,7 +254,11 @@ async fn connection(
                     ClientMsg::Headset(h) => hub.set_headset(&h),
                     ClientMsg::RequestKeyframe => link.request_keyframe(),
                     ClientMsg::InvalidateFrames { first } => link.invalidate(first),
-                    ClientMsg::LinkReport { received, lost, frames_lost } => link.report(received, lost, frames_lost),
+                    ClientMsg::LinkReport {
+                        received,
+                        lost,
+                        frames_lost,
+                    } => link.report(received, lost, frames_lost),
                     ClientMsg::Ping { t_us } => {
                         let _ = link.control.send(ServerMsg::Pong { t_us });
                     }

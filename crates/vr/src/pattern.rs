@@ -49,7 +49,10 @@ struct Params {
 fn compose(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
     std::array::from_fn(|i| {
         let (r, c) = (i / 4 * 4, i % 4);
-        a[r] * b[c] + a[r + 1] * b[c + 4] + a[r + 2] * b[c + 8] + if c == 3 { a[r + 3] } else { 0.0 }
+        a[r] * b[c]
+            + a[r + 1] * b[c + 4]
+            + a[r + 2] * b[c + 8]
+            + if c == 3 { a[r + 3] } else { 0.0 }
     })
 }
 
@@ -66,8 +69,16 @@ impl Painter {
         // SAFETY: valid shader code and descriptions.
         unsafe {
             let d = &gpu.device;
-            d.CreateVertexShader(blob(&compile(SHADER, s!("vertex"), s!("vs_5_0"))?), None, Some(&mut vertex))?;
-            d.CreatePixelShader(blob(&compile(SHADER, s!("pixel"), s!("ps_5_0"))?), None, Some(&mut pixel))?;
+            d.CreateVertexShader(
+                blob(&compile(SHADER, s!("vertex"), s!("vs_5_0"))?),
+                None,
+                Some(&mut vertex),
+            )?;
+            d.CreatePixelShader(
+                blob(&compile(SHADER, s!("pixel"), s!("ps_5_0"))?),
+                None,
+                Some(&mut pixel),
+            )?;
             d.CreateBuffer(
                 &D3D11_BUFFER_DESC {
                     ByteWidth: size_of::<Params>() as u32,
@@ -97,7 +108,9 @@ impl Painter {
                 ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
                 ..Default::default()
             };
-            self.gpu.device.CreateRenderTargetView(&texture, Some(&desc), Some(&mut target))?;
+            self.gpu
+                .device
+                .CreateRenderTargetView(&texture, Some(&desc), Some(&mut target))?;
             let lock = c.cast::<ID3D11Multithread>()?;
             lock.Enter();
             c.UpdateSubresource(&self.constants, 0, None, (&raw const *p).cast(), 0, 0);
@@ -122,7 +135,10 @@ impl Painter {
 }
 
 fn textures(hub: &Hub, size: [u32; 2]) -> Result<[[u64; 3]; 2]> {
-    let make = || hub.gpu.create_set(0, size[0], size[1], DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, 1);
+    let make = || {
+        hub.gpu
+            .create_set(0, size[0], size[1], DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32, 1)
+    };
     Ok([make()?, make()?])
 }
 
@@ -156,7 +172,12 @@ pub fn serve() -> Result<()> {
             };
             painter.paint(texture[eye], size, &p)?;
         }
-        hub.submit(Layer { texture, bounds: [[0.0, 0.0, 1.0, 1.0]; 2], pose: head, prediction: 0.0 });
+        hub.submit(Layer {
+            texture,
+            bounds: [[0.0, 0.0, 1.0, 1.0]; 2],
+            pose: head,
+            prediction: 0.0,
+        });
         hub.present(0);
     }
 }

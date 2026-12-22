@@ -92,7 +92,8 @@ pub fn runtime() -> Result<PathBuf> {
     let file = PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?)
         .join("openvr")
         .join("openvrpaths.vrpath");
-    let text = std::fs::read_to_string(&file).context("SteamVR is not installed on this computer (or never ran)")?;
+    let text = std::fs::read_to_string(&file)
+        .context("SteamVR is not installed on this computer (or never ran)")?;
     let v: Value = serde_json::from_str(&text).with_context(|| format!("in {}", file.display()))?;
     v["runtime"]
         .as_array()
@@ -118,9 +119,21 @@ fn write_actions() -> Result<PathBuf> {
         let mut source = |path: &str, mode: &str, inputs: Value| {
             sources.push(json!({"path": format!("/user/hand/{side}/input/{path}"), "mode": mode, "inputs": inputs}));
         };
-        source("system", "button", json!({"click": action("system", "boolean")}));
-        source("a", "button", json!({"click": action("a", "boolean"), "touch": action("a_touch", "boolean")}));
-        source("b", "button", json!({"click": action("b", "boolean"), "touch": action("b_touch", "boolean")}));
+        source(
+            "system",
+            "button",
+            json!({"click": action("system", "boolean")}),
+        );
+        source(
+            "a",
+            "button",
+            json!({"click": action("a", "boolean"), "touch": action("a_touch", "boolean")}),
+        );
+        source(
+            "b",
+            "button",
+            json!({"click": action("b", "boolean"), "touch": action("b_touch", "boolean")}),
+        );
         source(
             "trigger",
             "trigger",
@@ -135,7 +148,11 @@ fn write_actions() -> Result<PathBuf> {
             "trackpad",
             json!({"position": action("trackpad", "vector2"), "touch": action("trackpad_touch", "boolean")}),
         );
-        source("trackpad", "force_sensor", json!({"force": action("trackpad_force", "vector1")}));
+        source(
+            "trackpad",
+            "force_sensor",
+            json!({"force": action("trackpad_force", "vector1")}),
+        );
         source(
             "thumbstick",
             "joystick",
@@ -145,14 +162,24 @@ fn write_actions() -> Result<PathBuf> {
                 "touch": action("stick_touch", "boolean"),
             }),
         );
-        source("grip", "trigger", json!({"pull": action("grip", "vector1"), "touch": action("grip_touch", "boolean")}));
-        source("grip", "force_sensor", json!({"force": action("grip_force", "vector1")}));
+        source(
+            "grip",
+            "trigger",
+            json!({"pull": action("grip", "vector1"), "touch": action("grip_touch", "boolean")}),
+        );
+        source(
+            "grip",
+            "force_sensor",
+            json!({"force": action("grip_force", "vector1")}),
+        );
         let skeleton = format!("/actions/main/in/{side}_skeleton");
         actions.push(json!({
             "name": skeleton, "type": "skeleton", "requirement": "optional",
             "skeleton": format!("/skeleton/hand/{side}"),
         }));
-        skeletons.push(json!({"output": skeleton, "path": format!("/user/hand/{side}/input/skeleton/{side}")}));
+        skeletons.push(
+            json!({"output": skeleton, "path": format!("/user/hand/{side}/input/skeleton/{side}")}),
+        );
         let haptic = format!("/actions/main/out/{side}_haptic");
         actions.push(json!({"name": haptic, "type": "vibration", "requirement": "optional"}));
         haptics.push(json!({"output": haptic, "path": format!("/user/hand/{side}/output/haptic")}));
@@ -175,7 +202,10 @@ fn write_actions() -> Result<PathBuf> {
         "default_bindings": [{"controller_type": "knuckles", "binding_url": "knuckles.json"}],
         "localization": [],
     });
-    std::fs::write(dir.join("knuckles.json"), serde_json::to_string_pretty(&bindings)?)?;
+    std::fs::write(
+        dir.join("knuckles.json"),
+        serde_json::to_string_pretty(&bindings)?,
+    )?;
     let path = dir.join("actions.json");
     std::fs::write(&path, serde_json::to_string_pretty(&manifest)?)?;
     Ok(path)
@@ -197,7 +227,11 @@ fn check(e: *const c_char) -> Result<()> {
 }
 
 fn text(s: &[c_char; 64]) -> String {
-    let bytes: Vec<u8> = s.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    let bytes: Vec<u8> = s
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -212,8 +246,12 @@ fn pose(p: &GdcPose) -> Option<Pose> {
 impl SteamVr {
     /// Starts SteamVR if it is not running, and becomes its running application.
     pub fn new() -> Result<Self> {
-        let dll = runtime()?.join("bin").join("win64").join("vrclient_x64.dll");
-        ensure!(dll.exists(), "SteamVR's installation has no {}", dll.display());
+        let dll = runtime()?.join("bin").join("vrclient_x64.dll");
+        ensure!(
+            dll.exists(),
+            "SteamVR's installation has no {}",
+            dll.display()
+        );
         let dll: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated path; the calls that follow only run after this works.
         check(unsafe { gdc_init(dll.as_ptr()) }).context("SteamVR on this computer")?;
@@ -237,10 +275,13 @@ impl SteamVr {
             gdc_headset(h.as_mut_ptr(), &pointers, HIDDEN_ROOM as u32);
             h.assume_init()
         };
-        let mut hidden = hidden.into_iter().zip(h.hidden_triangles).map(|(mut v, n)| {
-            v.truncate(n as usize * 3);
-            v
-        });
+        let mut hidden = hidden
+            .into_iter()
+            .zip(h.hidden_triangles)
+            .map(|(mut v, n)| {
+                v.truncate(n as usize * 3);
+                v
+            });
         let mut eye = |i: usize| Eye {
             projection: h.projection[i],
             to_head: h.to_head[i],

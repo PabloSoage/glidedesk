@@ -50,7 +50,12 @@ enum Host {
         /// Speed of the slowest cable on the way, in Mbit/s, less some room.
         #[arg(long)]
         send_mbps: Option<u32>,
-        #[arg(long, env = "GLIDEDESK_VR_PASSWORD", hide_env_values = true, hide = true)]
+        #[arg(
+            long,
+            env = "GLIDEDESK_VR_PASSWORD",
+            hide_env_values = true,
+            hide = true
+        )]
         password: Option<String>,
     },
     /// Take the driver out of SteamVR.
@@ -65,7 +70,12 @@ struct Connect {
     host: Option<String>,
     #[arg(long, default_value_t = DEFAULT_PORT)]
     port: u16,
-    #[arg(long, env = "GLIDEDESK_VR_PASSWORD", hide_env_values = true, hide = true)]
+    #[arg(
+        long,
+        env = "GLIDEDESK_VR_PASSWORD",
+        hide_env_values = true,
+        hide = true
+    )]
     password: Option<String>,
     /// SHA-256 fingerprint of the other computer's certificate.
     #[arg(long)]
@@ -143,7 +153,8 @@ pub fn ask(question: &str) -> Result<String> {
 }
 
 pub fn main() -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("GLIDEDESK_LOG").unwrap_or_else(|_| "info".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("GLIDEDESK_LOG")
+        .unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -181,8 +192,14 @@ fn guide() -> Result<()> {
     match ask("1, 2 or 3?")?.as_str() {
         "1" => {
             let last = Remembered::load().last;
-            let hint = if last.is_empty() { String::new() } else { format!(" [{last}]") };
-            let host = ask(&format!("Name or address of the computer that renders{hint}:"))?;
+            let hint = if last.is_empty() {
+                String::new()
+            } else {
+                format!(" [{last}]")
+            };
+            let host = ask(&format!(
+                "Name or address of the computer that renders{hint}:"
+            ))?;
             let mut args = vec!["glidedesk-vr".to_owned(), "connect".to_owned()];
             if !host.is_empty() {
                 args.push(host);
@@ -190,9 +207,16 @@ fn guide() -> Result<()> {
             run(Cli::try_parse_from(args)?.command.context("no command")?)
         }
         "2" => run(Command::Host {
-            command: Host::Install { gpu: String::new(), port: None, send_mbps: None, password: None },
+            command: Host::Install {
+                gpu: String::new(),
+                port: None,
+                send_mbps: None,
+                password: None,
+            },
         }),
-        "3" => run(Command::Host { command: Host::Uninstall }),
+        "3" => run(Command::Host {
+            command: Host::Uninstall,
+        }),
         _ => bail!("nothing done"),
     }
 }
@@ -201,7 +225,12 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::Connect(c) => connect(c),
         Command::Host { command } => match command {
-            Host::Install { gpu, port, send_mbps, password } => crate::setup::install(gpu, port, send_mbps, password),
+            Host::Install {
+                gpu,
+                port,
+                send_mbps,
+                password,
+            } => crate::setup::install(gpu, port, send_mbps, password),
             Host::Uninstall => crate::setup::uninstall(),
             Host::Test => crate::pattern::serve(),
         },
@@ -217,18 +246,29 @@ fn connect(c: Connect) -> Result<()> {
     };
     let name = format!("{host}:{}", c.port);
     let trust = if let Some(f) = &c.fingerprint {
-        Trust { pinned: Some(trust::parse_fingerprint(f).map_err(anyhow::Error::msg)?), confirm: None }
+        Trust {
+            pinned: Some(trust::parse_fingerprint(f).map_err(anyhow::Error::msg)?),
+            confirm: None,
+        }
     } else if let Some(f) = remembered.known.get(&name) {
-        Trust { pinned: Some(trust::parse_fingerprint(f).map_err(anyhow::Error::msg)?), confirm: None }
+        Trust {
+            pinned: Some(trust::parse_fingerprint(f).map_err(anyhow::Error::msg)?),
+            confirm: None,
+        }
     } else {
         let name = name.clone();
         Trust {
             pinned: None,
             confirm: Some(Arc::new(move |fp| {
-                println!("First connection to {name}. The fingerprint of its certificate is\n  {}", trust::hex(fp));
+                println!(
+                    "First connection to {name}. The fingerprint of its certificate is\n  {}",
+                    trust::hex(fp)
+                );
                 println!("(the other computer shows it with: glidedesk-vr host install)");
                 std::io::stdin().is_terminal()
-                    && ask("Is it the right computer? (y/n)").is_ok_and(|a| matches!(a.to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sí"))
+                    && ask("Is it the right computer? (y/n)").is_ok_and(|a| {
+                        matches!(a.to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sí")
+                    })
             })),
         }
     };
@@ -243,10 +283,17 @@ fn connect(c: Connect) -> Result<()> {
         Arc::new(SteamVr::new()?)
     };
     let headset = device.headset();
-    info!(headset.manufacturer, headset.model, headset.refresh, "Headset");
+    info!(
+        headset.manufacturer,
+        headset.model, headset.refresh, "Headset"
+    );
     // The Index's own 100 %. SteamVR's recommendation depends on how fast this computer's
     // GPU is, and it is not the one that renders.
-    let normal = if headset.model.contains("Index") { [2016, 2240] } else { headset.render };
+    let normal = if headset.model.contains("Index") {
+        [2016, 2240]
+    } else {
+        headset.render
+    };
     let scale = c.resolution.clamp(30, 200) as f32 / 100.0;
     let opts = session::Options {
         port: c.port,

@@ -7,7 +7,7 @@
 //!
 //! Two implementations of the same AEAD, interchangeable on the wire: RustCrypto's
 //! `chacha20poly1305` (the default), or `ring`'s with the `ring` feature (assembly on x86-64
-//! and ARMv8, several times faster where it matters, phones and the Termux server). The
+//! and ARMv8, about three times faster), which every program here turns on. The
 //! `crypto_speed` test measures whichever is built.
 
 #[cfg(not(feature = "ring"))]

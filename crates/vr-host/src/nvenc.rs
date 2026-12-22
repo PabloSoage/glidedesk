@@ -109,7 +109,10 @@ impl Encoder {
         }
         let widest = this.cap(nv::NV_ENC_CAPS_WIDTH_MAX)? as u32;
         if this.size.0 > widest {
-            bail!("the video is {} pixels wide, this GPU encodes up to {widest}", this.size.0);
+            bail!(
+                "the video is {} pixels wide, this GPU encodes up to {widest}",
+                this.size.0
+            );
         }
         this.invalidation = this.cap(nv::NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION)? > 0;
         // Two encoder units (4070 Ti and up) share each frame: about half the time.
@@ -221,7 +224,11 @@ impl Encoder {
             h.idrPeriod = nv::NVENC_INFINITE_GOPLENGTH;
             h.set_repeatSPSPPS(1);
             h.set_chromaFormatIDC(1);
-            let depth = if self.ten_bit { nv::NV_ENC_BIT_DEPTH_10 } else { nv::NV_ENC_BIT_DEPTH_8 };
+            let depth = if self.ten_bit {
+                nv::NV_ENC_BIT_DEPTH_10
+            } else {
+                nv::NV_ENC_BIT_DEPTH_8
+            };
             h.inputBitDepth = depth;
             h.outputBitDepth = depth;
             if self.invalidation {
@@ -327,7 +334,8 @@ impl Encoder {
             ..Default::default()
         };
         if self.force_idr {
-            pic.encodePicFlags = (nv::NV_ENC_PIC_FLAG_FORCEIDR | nv::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) as u32;
+            pic.encodePicFlags =
+                (nv::NV_ENC_PIC_FLAG_FORCEIDR | nv::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS) as u32;
         }
         let out = self.run(&mut pic);
         call!(self, nvEncUnmapInputResource, self.enc, map.mappedResource)?;
@@ -352,12 +360,19 @@ impl Encoder {
         call!(self, nvEncLockBitstream, self.enc, &mut lock)?;
         // SAFETY: NVENC guarantees the locked pointer covers bitstreamSizeInBytes.
         let data = unsafe {
-            std::slice::from_raw_parts(lock.bitstreamBufferPtr as *const u8, lock.bitstreamSizeInBytes as usize)
+            std::slice::from_raw_parts(
+                lock.bitstreamBufferPtr as *const u8,
+                lock.bitstreamSizeInBytes as usize,
+            )
         }
         .to_vec();
         let keyframe = lock.pictureType == nv::NV_ENC_PIC_TYPE_IDR;
         call!(self, nvEncUnlockBitstream, self.enc, self.bitstream)?;
-        Ok(Encoded { data, keyframe, recovery: self.recovery })
+        Ok(Encoded {
+            data,
+            keyframe,
+            recovery: self.recovery,
+        })
     }
 }
 
@@ -368,7 +383,8 @@ impl Drop for Encoder {
         }
         // SAFETY: handles of this session, released once, before the session.
         unsafe {
-            if let (Some(f), false) = (self.f.nvEncDestroyBitstreamBuffer, self.bitstream.is_null()) {
+            if let (Some(f), false) = (self.f.nvEncDestroyBitstreamBuffer, self.bitstream.is_null())
+            {
                 f(self.enc, self.bitstream);
             }
             if let Some(f) = self.f.nvEncUnregisterResource {

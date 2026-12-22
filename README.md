@@ -22,6 +22,8 @@ A remote desktop for Linux that aims to feel like Windows RDP, or better:
   - **Any web browser** (port 3390): open `https://<server>:3390`, log in, done. WebRTC
     carries the same hardware-encoded video (HEVC where the browser decodes it, else H.264),
     Opus sound, and the input; WebRTC's congestion control sets the bitrate.
+- **VR** (preview, Windows): play SteamVR games rendered on this PC with a Valve Index plugged
+  into another one ([below](#vr-the-games-on-one-pc-the-headset-on-another-preview)).
 - **No fixed bandwidth**: frames are encoded at a constant quality, so a still desktop costs
   almost nothing; only the ceiling a frame may reach follows the link, from the measured
   delay (it drops as soon as frames queue, and climbs back while the link is clean).
@@ -541,6 +543,62 @@ on the encoder's GPU, so that frames go to NVENC without leaving it. With a phys
 too, the virtual one extends the desktop: windows on it are not seen on the physical one. The
 driver's settings (its watchdog, the GPU by name) are in `HKLM\SOFTWARE\SudoMaker\SudoVDA`.
 
+## VR: the games on one PC, the headset on another (preview)
+
+SteamVR and the game run on the PC with the fast GPU; a Valve Index is plugged into another
+one, a laptop for example, that only decodes video. The game sees an Index with its
+controllers: poses, buttons, finger tracking, vibration, trackers, sound and the headset's own
+lenses and refresh rate (80 to 144 Hz) are the real ones, from the other side.
+
+| | PC that renders | PC with the headset |
+|---|---|---|
+| System | Windows 10/11, SteamVR | Windows 10/11, SteamVR |
+| GPU | NVIDIA with NVENC HEVC (two encoders, as in an RTX 5070 Ti, share each frame) | one that decodes 10-bit HEVC (`--eight-bit` if it does not) and has the DisplayPort the Index needs |
+| Network | gigabit cable | gigabit cable (the Index is wired anyway) |
+
+Both programs are in the same folder, `glidedesk-vr`: keep its files together. Opening
+`glidedesk-vr.exe` with a double click asks what the computer is for; or, on the command line:
+
+```powershell
+# On the PC that renders, once, with SteamVR closed. Asks for a password.
+glidedesk-vr host install
+# Then start SteamVR there: it waits for the headset. Unlock the PC (see below).
+
+# On the PC with the headset, with its SteamVR set up as always:
+glidedesk-vr connect <the other PC>
+```
+
+Allow `vrserver.exe` in the Windows firewall of the first PC when it asks (port 3392, TCP and
+UDP). The first connection shows the certificate's fingerprint, as SSH does.
+
+- **System button**: the one of the real controllers opens the menu of the SteamVR beside the
+  headset. For the menu of the PC that renders, hold **A and B** of one controller for half a
+  second.
+- **A flat greenish picture**: Windows is locked on the PC that renders, and SteamVR covers the
+  headset's picture then. Unlock it.
+- **Room**: the limits of the play area are drawn by the PC with the headset; do the room setup
+  there.
+- `--resolution` (percent), `--bitrate` (most Mbit/s, 200 by default), `--edges` (sharpness kept
+  at the sides) trade quality for time. Every second the client prints where the time goes:
+  the game, the encoder, the network, the decoder and the wait for the display.
+- `glidedesk-vr host uninstall` takes the driver out of SteamVR.
+
+Without a headset, `glidedesk-vr connect <host> --simulate` pretends to be one that looks
+around, and `glidedesk-vr host test` sends a test picture without SteamVR: together they
+measure a network and a pair of GPUs.
+
+How it keeps up: SteamVR renders with the head pose the client predicts for the moment the
+picture will be seen, from the delay it measures frame by frame; SteamVR beside the headset
+corrects what is left at the last moment (each picture carries the pose it was drawn with), so
+looking around does not depend on the network. The sides of each eye, blurred by the lenses
+anyway, are sent with less detail (about half the pixels), lost packets are rebuilt from
+parity, and a lost frame does not need a keyframe.
+
+**Tested so far**: the whole path through the real SteamVR on one PC (RTX 5070 Ti rendering, a
+simulated headset decoding on an RTX 2060 SUPER, network over loopback), at 90 Hz through
+SteamVR and up to 144 Hz with the test picture. **Not yet**: a real headset, two computers, and
+decoding on integrated or laptop GPUs.
+
 ## Over the Internet
 
 The bitrate follows the link by itself (see above), and when the link is too slow for the
@@ -623,6 +681,9 @@ cargo build --release -p glidedesk-desktop
 scripts\build-windows.ps1
 # Server, Windows: the same, with FFmpeg's encoders (the "host" feature of vcpkg.json).
 scripts\build-windows.ps1 --host
+# VR (both sides), Windows: target\release\glidedesk-vr\
+pwsh scripts/build-windows.ps1 --vr
+
 # Termux client, cross-compiled:
 cargo ndk -t arm64-v8a build --release -p glidedesk-x11
 # Android app (Gradle; builds the Rust core with cargo-ndk):

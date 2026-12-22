@@ -41,7 +41,7 @@ ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "57997
 ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
 libc = "0.2"
 ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-glidedesk-proto = { path = "../proto" }
+glidedesk-proto = { path = "../proto", features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 socket2 = { version = "0.6", features = ["all"] }
 x11rb = { version = "0.14", default-features = false, features = ["damage", "xfixes", "xtest"], optional = true }

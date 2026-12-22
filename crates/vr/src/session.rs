@@ -17,7 +17,8 @@ use anyhow::{Context, Result, bail};
 use glidedesk_client::trust::Trust;
 use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
 use glidedesk_proto::vr::{
-    self, ClientMsg, Feedback, FrameHeader, MAX_TRACKERS, ServerMsg, Skeleton, StreamSettings, Tracking,
+    self, ClientMsg, Feedback, FrameHeader, MAX_TRACKERS, ServerMsg, Skeleton, StreamSettings,
+    Tracking,
 };
 use glidedesk_proto::{fec, link, read_msg, write_msg};
 use tokio::sync::mpsc;
@@ -74,6 +75,15 @@ struct Stats {
     frames_lost: u32,
 }
 
+/// The pictures in use. One lock for both, so that the decoder never takes one that is on
+/// its way from ready to shown.
+#[derive(Default)]
+struct Screen {
+    ready: Option<Picture>,
+    /// Index of the picture being shown.
+    showing: Option<usize>,
+}
+
 struct Shared {
     device: Arc<dyn Device>,
     key: PacketKey,
@@ -88,9 +98,7 @@ struct Shared {
     horizon: AtomicU32,
     coded: Mutex<VecDeque<Coded>>,
     arrived: Condvar,
-    ready: Mutex<Option<Picture>>,
-    /// Index of the picture being shown.
-    showing: Mutex<Option<usize>>,
+    screen: Mutex<Screen>,
     packets: Mutex<link::LossCounter>,
     lost_frames: AtomicU32,
     need_keyframe: AtomicBool,
@@ -107,7 +115,9 @@ impl Shared {
 
     fn send(&self, plain: &[u8]) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.udp.send(&self.key.seal(Direction::ToServer, seq, plain));
+        let _ = self
+            .udp
+            .send(&self.key.seal(Direction::ToServer, seq, plain));
     }
 
     fn stopped(&self) -> bool {
@@ -123,31 +133,46 @@ impl Shared {
     }
 
     /// Runs `f` on a thread of its own; its failure ends the session.
-    fn spawn(self: &Arc<Self>, name: &str, f: impl FnOnce(&Self) -> Result<()> + Send + 'static) -> Result<std::thread::JoinHandle<()>> {
+    fn spawn(
+        self: &Arc<Self>,
+        name: &str,
+        f: impl FnOnce(&Self) -> Result<()> + Send + 'static,
+    ) -> Result<std::thread::JoinHandle<()>> {
         let s = Arc::clone(self);
-        Ok(std::thread::Builder::new().name(name.into()).spawn(move || {
-            driver_glidedesk::raise_thread_priority();
-            if let Err(e) = f(&s) {
-                s.end(Some(e));
-            }
-        })?)
+        Ok(std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                driver_glidedesk::raise_thread_priority();
+                if let Err(e) = f(&s) {
+                    s.end(Some(e));
+                }
+            })?)
     }
 }
 
 /// Follows `sample` slowly: one odd frame must not move the prediction.
 fn smooth(value: &AtomicU32, sample: u32) {
     let old = value.load(Ordering::Relaxed) as f32;
-    value.store((old + (sample as f32 - old) * 0.05) as u32, Ordering::Relaxed);
+    value.store(
+        (old + (sample as f32 - old) * 0.05) as u32,
+        Ordering::Relaxed,
+    );
 }
 
 /// Connects and stays connected until the user, the headset or the other side ends it.
 /// `known` gets the server's certificate fingerprint once the password was accepted.
 pub fn run(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u8; 32])) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(connect(opts, device, known))
 }
 
-async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u8; 32])) -> Result<()> {
+async fn connect(
+    opts: &Options,
+    device: Arc<dyn Device>,
+    known: impl FnOnce(&[u8; 32]),
+) -> Result<()> {
     let (tls, server, fingerprint) =
         glidedesk_client::native::connect_tls(&opts.host, opts.port, &opts.trust).await?;
     let (mut rd, mut wr) = tokio::io::split(tls);
@@ -163,7 +188,12 @@ async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u
     };
     write_msg(&mut wr, &hello).await?;
     let (key, token, format, audio) = match read_msg(&mut rd).await? {
-        ServerMsg::Welcome { key, token, video, audio } => (key, token, video, audio),
+        ServerMsg::Welcome {
+            key,
+            token,
+            video,
+            audio,
+        } => (key, token, video, audio),
         ServerMsg::Denied(why) => bail!("the other computer refused: {why}"),
         other => bail!("unexpected answer {other:?}"),
     };
@@ -194,8 +224,7 @@ async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u
         horizon: AtomicU32::new(0),
         coded: Mutex::default(),
         arrived: Condvar::new(),
-        ready: Mutex::default(),
-        showing: Mutex::default(),
+        screen: Mutex::default(),
         packets: Mutex::default(),
         lost_frames: AtomicU32::new(0),
         need_keyframe: AtomicBool::new(false),
@@ -205,7 +234,11 @@ async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u
 
     // The stream must live as long as the session; it is not Send, so it stays here.
     let sound = (audio && opts.sound)
-        .then(|| crate::audio::start().inspect_err(|e| warn!(error = format!("{e:#}"), "No sound")).ok())
+        .then(|| {
+            crate::audio::start()
+                .inspect_err(|e| warn!(error = format!("{e:#}"), "No sound"))
+                .ok()
+        })
         .flatten();
     let player = sound.as_ref().map(|(p, _)| p.clone());
     let hello = fec::hello_packet(&token);
@@ -218,7 +251,9 @@ async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u
         shared.spawn("vr-decoder", move |s| decode(s, &mut decoder, &p))?,
         {
             let save = opts.save.clone();
-            shared.spawn("vr-display", move |s| display(s, &renderer, &p2, save.as_deref()))?
+            shared.spawn("vr-display", move |s| {
+                display(s, &renderer, &p2, save.as_deref())
+            })?
         },
     ];
 
@@ -260,15 +295,31 @@ async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u
     let incoming = async {
         loop {
             // Not cancelled half way through a message: this future lives as long as `r`.
-            match read_msg(&mut rd).await.context("the other computer closed the connection")? {
-                ServerMsg::Haptic { hand, seconds, hz, amplitude } => device.haptic(hand, seconds, hz, amplitude),
+            match read_msg(&mut rd)
+                .await
+                .context("the other computer closed the connection")?
+            {
+                ServerMsg::Haptic {
+                    hand,
+                    seconds,
+                    hz,
+                    amplitude,
+                } => device.haptic(hand, seconds, hz, amplitude),
                 ServerMsg::Denied(why) => bail!("the other computer ended the session: {why}"),
-                ServerMsg::Pong { t_us } => debug!(ms = (shared.now_us() - t_us) as f32 / 1000.0, "Round trip"),
+                ServerMsg::Pong { t_us } => {
+                    debug!(ms = (shared.now_us() - t_us) as f32 / 1000.0, "Round trip")
+                }
                 ServerMsg::Welcome { .. } => bail!("second Welcome"),
             }
         }
     };
     let r: Result<()> = tokio::select! { r = r => r, r = incoming => r };
+    // Says goodbye, so that the other side does not wait for this one.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::io::AsyncWriteExt::shutdown(&mut wr),
+    )
+    .await;
     shared.end(None);
     for t in threads {
         let _ = t.join();
@@ -280,9 +331,17 @@ async fn connect(opts: &Options, device: Arc<dyn Device>, known: impl FnOnce(&[u
 }
 
 fn open_udp(server: SocketAddr) -> Result<std::net::UdpSocket> {
-    let s = socket2::Socket::new(socket2::Domain::for_address(server), socket2::Type::DGRAM, None)?;
+    let s = socket2::Socket::new(
+        socket2::Domain::for_address(server),
+        socket2::Type::DGRAM,
+        None,
+    )?;
     let _ = s.set_recv_buffer_size(glidedesk_client::native::UDP_BUFFER);
-    let any: SocketAddr = if server.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+    let any: SocketAddr = if server.is_ipv4() {
+        "0.0.0.0:0".parse()?
+    } else {
+        "[::]:0".parse()?
+    };
     s.bind(&any.into())?;
     s.connect(&server.into())?;
     s.set_read_timeout(Some(Duration::from_millis(200)))?;
@@ -305,7 +364,16 @@ fn track(s: &Shared, hello: &[u8]) -> Result<()> {
         if let Some(head) = now.head {
             let mut trackers = now.trackers;
             trackers.truncate(MAX_TRACKERS);
-            s.send(&vr::packet(vr::TRACKING, &Tracking { sample_us, head, worn: now.worn, hands: now.hands, trackers }));
+            s.send(&vr::packet(
+                vr::TRACKING,
+                &Tracking {
+                    sample_us,
+                    head,
+                    worn: now.worn,
+                    hands: now.hands,
+                    trackers,
+                },
+            ));
         }
         if n.is_multiple_of(3) {
             for hand in 0..2 {
@@ -389,10 +457,20 @@ fn receive(s: &Shared, player: Option<&crate::audio::Player>, drop: f32) -> Resu
                     s.lost_frames.fetch_add(1, Ordering::Relaxed);
                     s.stats.lock().unwrap().frames_lost += 1;
                     if wait == Wait::Nothing {
-                        asked = ask(&mut wait, Wait::Recovery, ClientMsg::InvalidateFrames { first: frame_id });
+                        asked = ask(
+                            &mut wait,
+                            Wait::Recovery,
+                            ClientMsg::InvalidateFrames { first: frame_id },
+                        );
                     }
                 }
-                fec::Event::Frame { frame_id, keyframe, recovery, data, spread } => {
+                fec::Event::Frame {
+                    frame_id,
+                    keyframe,
+                    recovery,
+                    data,
+                    spread,
+                } => {
                     let usable = match wait {
                         Wait::Nothing => true,
                         Wait::Keyframe => keyframe,
@@ -400,7 +478,12 @@ fn receive(s: &Shared, player: Option<&crate::audio::Player>, drop: f32) -> Resu
                     };
                     if usable {
                         wait = Wait::Nothing;
-                        s.coded.lock().unwrap().push_back(Coded { frame_id, keyframe, data, spread });
+                        s.coded.lock().unwrap().push_back(Coded {
+                            frame_id,
+                            keyframe,
+                            data,
+                            spread,
+                        });
                         s.arrived.notify_one();
                     }
                 }
@@ -415,12 +498,16 @@ fn receive(s: &Shared, player: Option<&crate::audio::Player>, drop: f32) -> Resu
 
 fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> {
     let mut failures = 0;
+    // After giving up on some frames, those that need them do not decode either.
+    let mut broken = false;
     while !s.stopped() {
         let coded = {
             let q = s.coded.lock().unwrap();
             let (mut q, _) = s
                 .arrived
-                .wait_timeout_while(q, Duration::from_millis(200), |q| q.is_empty() && !s.stopped())
+                .wait_timeout_while(q, Duration::from_millis(200), |q| {
+                    q.is_empty() && !s.stopped()
+                })
                 .unwrap();
             // Far behind (the GPU was busy with something else): jump to a keyframe.
             if q.len() > 6 {
@@ -428,6 +515,7 @@ fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> 
                     Some(k) => drop(q.drain(..k)),
                     None => {
                         q.clear();
+                        broken = true;
                         s.need_keyframe.store(true, Ordering::Relaxed);
                     }
                 }
@@ -435,30 +523,36 @@ fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> 
             q.pop_front()
         };
         let Some(coded) = coded else { continue };
+        broken &= !coded.keyframe;
+        if broken {
+            continue;
+        }
         let Some((header, bits)) = vr::split_frame(&coded.data) else {
             continue;
         };
         let begin = Instant::now();
-        let busy = [
-            *s.showing.lock().unwrap(),
-            s.ready.lock().unwrap().as_ref().map(Picture::index),
-        ];
-        let index = pictures.free(busy);
+        let index = {
+            let on = s.screen.lock().unwrap();
+            pictures.free([on.showing, on.ready.as_ref().map(Picture::index)])
+        };
         let picture = match decoder.decode(bits, coded.frame_id, header, pictures, index) {
             Ok(Some(p)) => p,
             Ok(None) => continue,
             Err(e) => {
                 failures += 1;
                 if failures > 20 {
-                    return Err(e.context("the video cannot be decoded on this GPU (try --eight-bit)"));
+                    return Err(
+                        e.context("the video cannot be decoded on this GPU (try --eight-bit)")
+                    );
                 }
                 warn!(error = format!("{e:#}"), "A frame did not decode");
+                broken = true;
                 s.need_keyframe.store(true, Ordering::Relaxed);
                 continue;
             }
         };
         failures = 0;
-        let skipped = s.ready.lock().unwrap().replace(picture).is_some();
+        let skipped = s.screen.lock().unwrap().ready.replace(picture).is_some();
         let mut st = s.stats.lock().unwrap();
         st.skipped += u32::from(skipped);
         st.bytes += coded.data.len();
@@ -468,7 +562,12 @@ fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> 
     Ok(())
 }
 
-fn display(s: &Shared, renderer: &Renderer, pictures: &Pictures, save: Option<&std::path::Path>) -> Result<()> {
+fn display(
+    s: &Shared,
+    renderer: &Renderer,
+    pictures: &Pictures,
+    save: Option<&std::path::Path>,
+) -> Result<()> {
     let mut shown: Option<FrameHeader> = None;
     while !s.stopped() {
         s.device.wait();
@@ -478,17 +577,22 @@ fn display(s: &Shared, renderer: &Renderer, pictures: &Pictures, save: Option<&s
             break;
         }
         let new = {
-            let mut ready = s.ready.lock().unwrap();
-            let new = ready.take();
+            let mut on = s.screen.lock().unwrap();
+            let new = on.ready.take();
             if let Some(p) = &new {
-                // Taken together, so that the decoder never sees it free.
-                *s.showing.lock().unwrap() = Some(p.index());
+                on.showing = Some(p.index());
             }
             new
         };
         if let Some(p) = &new {
             let wait_us = p.ready.elapsed().as_micros() as u32;
-            s.send(&vr::packet(vr::FEEDBACK, &Feedback { frame_id: p.frame_id, wait_us }));
+            s.send(&vr::packet(
+                vr::FEEDBACK,
+                &Feedback {
+                    frame_id: p.frame_id,
+                    wait_us,
+                },
+            ));
             renderer.draw(pictures, p)?;
             shown = Some(p.header);
             let seen = s.now_us() + (s.device.photons().max(0.0) * 1e6) as u64;

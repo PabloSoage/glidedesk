@@ -89,7 +89,8 @@ impl Vsync {
     }
 
     pub fn set_rate(&self, hz: f32) {
-        self.period_us.store((1e6 / hz.clamp(20.0, 500.0)) as u32, Ordering::Relaxed);
+        self.period_us
+            .store((1e6 / hz.clamp(20.0, 500.0)) as u32, Ordering::Relaxed);
         *self.phase.lock().unwrap() = Phase::default();
     }
 
@@ -117,7 +118,10 @@ impl Vsync {
 /// millisecond off.
 pub fn sleep_until(t: Instant) {
     const SPIN: Duration = Duration::from_micros(700);
-    if let Some(d) = t.checked_duration_since(Instant::now()).and_then(|d| d.checked_sub(SPIN)) {
+    if let Some(d) = t
+        .checked_duration_since(Instant::now())
+        .and_then(|d| d.checked_sub(SPIN))
+    {
         std::thread::sleep(d);
     }
     while Instant::now() < t {
