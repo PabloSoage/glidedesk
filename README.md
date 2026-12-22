@@ -181,6 +181,7 @@ Prebuilt binaries are on the [releases page](https://github.com/PabloSoage/glide
 | `glidedesk-service-linux.tar.gz` | the systemd units and PAM files to run the Linux server as a system service |
 | `glidedesk-host-windows-x86_64.exe` | the server for Windows 10/11 (preview: shares the signed-in user's desktop) |
 | `glidedesk-windows-x86_64.exe` | desktop client for Windows |
+| `glidedesk-vr-windows-x86_64.zip` | VR, both sides ([preview](#vr-the-games-on-one-pc-the-headset-on-another-preview)): extract the whole folder on each PC |
 | `glidedesk-linux-x86_64-ubuntu24.04`, `glidedesk-linux-x86_64-ubuntu26.04` | desktop client for Linux (Wayland or X11; uses the system FFmpeg: 6 on 24.04, 8 on 26.04) |
 | `glidedesk-android.apk` | Android client (RDP or native protocol) |
 | `glidedesk-x11-termux-aarch64` | client for Termux with termux-x11 (Android, arm64) |
@@ -556,7 +557,8 @@ lenses and refresh rate (80 to 144 Hz) are the real ones, from the other side.
 | GPU | NVIDIA with NVENC HEVC (two encoders, as in an RTX 5070 Ti, share each frame) | one that decodes 10-bit HEVC (`--eight-bit` if it does not) and has the DisplayPort the Index needs |
 | Network | gigabit cable | gigabit cable (the Index is wired anyway) |
 
-Both programs are in the same folder, `glidedesk-vr`: keep its files together. Opening
+Both sides use the same folder, `glidedesk-vr` (in `glidedesk-vr-windows-x86_64.zip`): extract
+it on each PC and keep its files together. Opening
 `glidedesk-vr.exe` with a double click asks what the computer is for; or, on the command line:
 
 ```powershell
