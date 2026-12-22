@@ -187,6 +187,12 @@ Prebuilt binaries are on the [releases page](https://github.com/PabloSoage/glide
 | `glidedesk-x11-termux-aarch64` | client for Termux with termux-x11 (Android, arm64) |
 | `glidedesk-x11-linux-x86_64` | the same small X11 client for Linux machines without a GPU |
 
+**Updates** (from 0.6.1): the Android app and the desktop client ask GitHub for a newer release
+when they open. The app shows what changed, downloads the APK and hands it to the installer you
+choose; the desktop client links to the release page. Both can be turned off (on the first screen
+of the app; in **Show options > Advanced** on the desktop) or asked by hand. The servers and the
+VR programs do not check.
+
 ## Server
 
 Requirements: Ubuntu 24.04 (GNOME 46) or 26.04 (GNOME 50); other distributions with GNOME 46+

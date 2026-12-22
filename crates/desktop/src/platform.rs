@@ -89,6 +89,16 @@ pub fn open_log() {
     }
 }
 
+/// Opens an https page in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    win::open(std::path::Path::new(url));
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 /// User and password for `host`: saved ones (the Windows Credential Manager, the Secret
 /// Service keyring elsewhere), else a sign-in dialog that can save them. `None` when
 /// cancelled or unavailable.

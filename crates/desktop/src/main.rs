@@ -25,6 +25,7 @@ mod profile;
 mod render;
 #[cfg(windows)]
 mod shared;
+mod update;
 mod video;
 
 use std::collections::HashSet;

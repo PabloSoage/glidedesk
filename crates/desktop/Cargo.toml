@@ -31,6 +31,7 @@ hex = "0.4"
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-winit = { version = "0.37", default-features = false }
 egui-wgpu = { version = "0.37", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
 # FFmpeg linked in (vcpkg.json; scripts/build-windows.ps1): one .exe, nothing to install.

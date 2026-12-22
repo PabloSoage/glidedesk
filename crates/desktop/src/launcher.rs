@@ -3,12 +3,14 @@
 //! same [`Args`] as the command line, and saves and opens them as `.glidedesk` profiles.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{Color32, Vec2};
 use egui_wgpu::ScreenDescriptor;
 use winit::window::Window;
 
 use crate::profile::{History, KnownHosts, Profile, config_dir};
+use crate::update::{self, Status};
 use crate::{Args, CodecChoice, decode, platform};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,11 +81,15 @@ pub struct Launcher {
     pub fingerprint: String,
     pub profile_path: String,
     pub status_msg: Option<(String, bool)>,
+    pub updates: update::Checker,
 }
 
 impl Launcher {
-    pub fn new() -> Self {
+    pub fn new(updates: update::Checker) -> Self {
         let history = History::load();
+        if !history.no_update_check {
+            updates.check(false);
+        }
         let known_hosts = KnownHosts::load();
         let host = history.hosts.first().cloned().unwrap_or_default();
         let user = history.last_user.clone().unwrap_or_default();
@@ -114,6 +120,7 @@ impl Launcher {
             fingerprint: String::new(),
             profile_path: default_profile,
             status_msg: None,
+            updates,
         }
     }
 
@@ -288,6 +295,14 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                 .color(Color32::from_gray(180)),
         );
     });
+    if let Status::Available(new) = launcher.updates.status() {
+        ui.horizontal(|ui| {
+            ui.label(format!("glidedesk {} is available", new.version));
+            if ui.button("What's new and download").clicked() {
+                platform::open_url(&new.page);
+            }
+        });
+    }
     ui.add_space(4.0);
     ui.separator();
     ui.add_space(6.0);
@@ -620,6 +635,42 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                 });
                 ui.add_space(6.0);
                 ui.group(|ui| {
+                    ui.label(egui::RichText::new("Updates").strong());
+                    ui.add_space(4.0);
+                    let status = launcher.updates.status();
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "Version {}{}",
+                            env!("CARGO_PKG_VERSION"),
+                            match &status {
+                                Status::Idle => String::new(),
+                                Status::Checking => ". Checking…".into(),
+                                Status::UpToDate => ", the newest".into(),
+                                Status::Failed => ". GitHub could not be reached".into(),
+                                Status::Available(new) => format!(". {} is available", new.version),
+                            }
+                        ));
+                        let button = egui::Button::new("Check now");
+                        if ui
+                            .add_enabled(!matches!(status, Status::Checking), button)
+                            .clicked()
+                        {
+                            launcher.updates.check(true);
+                        }
+                    });
+                    let mut on_start = !launcher.history.no_update_check;
+                    if ui
+                        .checkbox(&mut on_start, "Check on GitHub when this window opens")
+                        .changed()
+                    {
+                        launcher.history.no_update_check = !on_start;
+                        if let Err(e) = launcher.history.save() {
+                            launcher.status_msg = Some((format!("Could not save: {e:#}"), true));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.group(|ui| {
                     ui.label(egui::RichText::new("Log").strong());
                     ui.add_space(4.0);
                     let log = platform::log_path();
@@ -645,7 +696,7 @@ pub struct LauncherState {
 }
 
 impl LauncherState {
-    pub fn new(window: &Window, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(window: &Arc<Window>, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let egui_ctx = egui::Context::default();
         let viewport_id = egui_ctx.viewport_id();
         let egui_state = egui_winit::State::new(
@@ -658,7 +709,10 @@ impl LauncherState {
         );
         let egui_renderer =
             egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
-        let launcher = Launcher::new();
+        let launcher = Launcher::new(update::Checker::new({
+            let window = Arc::clone(window);
+            move || window.request_redraw()
+        }));
 
         Self {
             launcher,

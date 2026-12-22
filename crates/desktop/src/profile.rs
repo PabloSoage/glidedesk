@@ -66,6 +66,9 @@ pub fn config_dir() -> PathBuf {
 pub struct History {
     pub hosts: Vec<String>,
     pub last_user: Option<String>,
+    /// Do not ask GitHub for a newer version when the connection window opens.
+    #[serde(default)]
+    pub no_update_check: bool,
 }
 
 impl History {

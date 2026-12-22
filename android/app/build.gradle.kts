@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.pablosoage.glidedesk"
         minSdk = 29
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.6.0"
+        versionCode = 10
+        versionName = "0.6.1"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -72,6 +72,7 @@ dependencies {
     // The phone server's privileged helper as a Shizuku user service.
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
+    testImplementation(libs.junit)
 }
 
 // --- Rust core (crates/android) through cargo-ndk, as in Rustify ---

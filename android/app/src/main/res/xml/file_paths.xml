@@ -3,4 +3,6 @@
      (TMPDIR = cacheDir, see MainActivity), shared on the clipboard as content URIs. -->
 <paths>
     <cache-path name="clipboard" path="glidedesk-clipboard/" />
+    <!-- The release APK downloaded by the in-app updater. -->
+    <cache-path name="updates" path="updates/" />
 </paths>

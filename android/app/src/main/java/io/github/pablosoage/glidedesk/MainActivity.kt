@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
@@ -24,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,6 +40,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.github.pablosoage.glidedesk.update.AppUpdate
+import io.github.pablosoage.glidedesk.update.UpdateDialog
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -138,7 +143,7 @@ private fun ConnectScreen(
     // The apps this host offered last time (low-latency mode).
     val knownApps = (prefs.getString("apps:${host.trim()}", "") ?: "").split('\n').filter { it.isNotBlank() }
     Column(
-        Modifier.fillMaxSize().padding(24.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
     ) {
         Text("glidedesk", style = MaterialTheme.typography.headlineMedium)
@@ -204,6 +209,49 @@ private fun ConnectScreen(
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Connect") }
         if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.error)
+        Updates(prefs)
+    }
+}
+
+/** The installed version, and whether there is a newer one on GitHub: asked when the app opens, unless turned off. */
+@Composable
+private fun Updates(prefs: android.content.SharedPreferences) {
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    var onStart by remember { mutableStateOf(prefs.getBoolean("check_updates", true)) }
+    LaunchedEffect(Unit) { if (onStart) AppUpdate.checkOnStart(context) }
+    val status = AppUpdate.status
+    androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "Version ${BuildConfig.VERSION_NAME}" + when (status) {
+                AppUpdate.Status.UpToDate -> ", the newest"
+                AppUpdate.Status.Failed -> ". GitHub could not be reached"
+                is AppUpdate.Status.Available -> ". ${status.update.version} is available"
+                else -> ""
+            },
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        if (status is AppUpdate.Status.Available) {
+            TextButton(onClick = { AppUpdate.dismissed = false }) { Text("See what is new") }
+        } else {
+            TextButton(
+                onClick = { AppUpdate.check(context) },
+                enabled = status != AppUpdate.Status.Checking,
+            ) { Text(if (status == AppUpdate.Status.Checking) "Checking…" else "Check for updates") }
+        }
+    }
+    androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Check for updates when the app opens", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        androidx.compose.material3.Switch(
+            checked = onStart,
+            onCheckedChange = {
+                onStart = it
+                prefs.edit().putBoolean("check_updates", it).apply()
+            },
+        )
+    }
+    if (status is AppUpdate.Status.Available && !AppUpdate.dismissed) {
+        UpdateDialog(status.update, onDismiss = { AppUpdate.dismissed = true })
     }
 }
 
