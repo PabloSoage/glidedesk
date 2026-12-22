@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::headset::Device;
-use crate::video::{Decoder, Gpu, Picture, Pictures, Renderer};
+use crate::video::{Decoder, Gpu, Picture, Pictures};
 
 /// How often poses are sent: SteamVR on the other side takes the newest when a frame starts.
 const TRACKING_PERIOD: Duration = Duration::from_micros(2500);
@@ -82,6 +83,18 @@ struct Screen {
     ready: Option<Picture>,
     /// Index of the picture being shown.
     showing: Option<usize>,
+    /// Those the GPU is working on.
+    drawing: Vec<usize>,
+}
+
+/// A frame the GPU is decoding and drawing.
+struct Drawing {
+    index: usize,
+    frame_id: u32,
+    header: FrameHeader,
+    begin: Instant,
+    bytes: usize,
+    spread: Duration,
 }
 
 struct Shared {
@@ -209,7 +222,6 @@ async fn connect(
 
     let gpu = Gpu::new(device.adapter(), &opts.gpu)?;
     let pictures = Arc::new(Pictures::new(&gpu, &format)?);
-    let renderer = Renderer::new(&gpu, &format)?;
     let mut decoder = Decoder::new(&gpu, &format)?;
     let (control, mut outgoing) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
@@ -245,14 +257,20 @@ async fn connect(
     let drop = opts.drop;
     let p = Arc::clone(&pictures);
     let p2 = Arc::clone(&pictures);
+    // No room: at most one frame waits for the GPU to end the one before.
+    let (drawing, drawn) = sync_channel(0);
     let threads = [
         shared.spawn("vr-tracking", move |s| track(s, &hello))?,
         shared.spawn("vr-network", move |s| receive(s, player.as_ref(), drop))?,
-        shared.spawn("vr-decoder", move |s| decode(s, &mut decoder, &p))?,
+        shared.spawn("vr-decoder", move |s| decode(s, &mut decoder, &p, &drawing))?,
+        {
+            let (gpu, p) = (gpu.clone(), Arc::clone(&pictures));
+            shared.spawn("vr-finisher", move |s| finish(s, &gpu, &p, &drawn))?
+        },
         {
             let save = opts.save.clone();
             shared.spawn("vr-display", move |s| {
-                display(s, &renderer, &p2, save.as_deref())
+                display(s, &gpu, &p2, save.as_deref())
             })?
         },
     ];
@@ -496,7 +514,12 @@ fn receive(s: &Shared, player: Option<&crate::audio::Player>, drop: f32) -> Resu
     Ok(())
 }
 
-fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> {
+fn decode(
+    s: &Shared,
+    decoder: &mut Decoder,
+    pictures: &Pictures,
+    drawing: &SyncSender<Drawing>,
+) -> Result<()> {
     let mut failures = 0;
     // After giving up on some frames, those that need them do not decode either.
     let mut broken = false;
@@ -532,12 +555,22 @@ fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> 
         };
         let begin = Instant::now();
         let index = {
-            let on = s.screen.lock().unwrap();
-            pictures.free([on.showing, on.ready.as_ref().map(Picture::index)])
+            let mut on = s.screen.lock().unwrap();
+            let index = pictures.free(|i| {
+                on.showing == Some(i)
+                    || on.ready.as_ref().is_some_and(|p| p.index == i)
+                    || on.drawing.contains(&i)
+            });
+            on.drawing.push(index);
+            index
         };
-        let picture = match decoder.decode(bits, coded.frame_id, header, pictures, index) {
-            Ok(Some(p)) => p,
-            Ok(None) => continue,
+        let drawn = decoder.decode(bits, pictures, index);
+        if !matches!(drawn, Ok(true)) {
+            s.screen.lock().unwrap().drawing.retain(|i| *i != index);
+        }
+        match drawn {
+            Ok(true) => {}
+            Ok(false) => continue,
             Err(e) => {
                 failures += 1;
                 if failures > 20 {
@@ -550,25 +583,54 @@ fn decode(s: &Shared, decoder: &mut Decoder, pictures: &Pictures) -> Result<()> 
                 s.need_keyframe.store(true, Ordering::Relaxed);
                 continue;
             }
-        };
+        }
         failures = 0;
-        let skipped = s.screen.lock().unwrap().ready.replace(picture).is_some();
+        let sent = drawing.send(Drawing {
+            index,
+            frame_id: coded.frame_id,
+            header,
+            begin,
+            bytes: coded.data.len(),
+            spread: coded.spread,
+        });
+        if sent.is_err() {
+            break; // the session is over
+        }
+    }
+    Ok(())
+}
+
+/// Waits for the GPU, so that the decoder can go on with the next frame meanwhile.
+fn finish(s: &Shared, gpu: &Gpu, pictures: &Pictures, drawing: &Receiver<Drawing>) -> Result<()> {
+    for d in drawing {
+        pictures.wait(gpu, d.index)?;
+        let picture = Picture {
+            index: d.index,
+            frame_id: d.frame_id,
+            header: d.header,
+            ready: Instant::now(),
+        };
+        let skipped = {
+            let mut on = s.screen.lock().unwrap();
+            on.drawing.retain(|i| *i != d.index);
+            on.ready.replace(picture).is_some()
+        };
         let mut st = s.stats.lock().unwrap();
         st.skipped += u32::from(skipped);
-        st.bytes += coded.data.len();
-        st.spread.push(coded.spread.as_micros() as u32);
-        st.decode.push(begin.elapsed().as_micros() as u32);
+        st.bytes += d.bytes;
+        st.spread.push(d.spread.as_micros() as u32);
+        st.decode.push(d.begin.elapsed().as_micros() as u32);
     }
     Ok(())
 }
 
 fn display(
     s: &Shared,
-    renderer: &Renderer,
+    gpu: &Gpu,
     pictures: &Pictures,
     save: Option<&std::path::Path>,
 ) -> Result<()> {
-    let mut shown: Option<FrameHeader> = None;
+    let mut shown: Option<(FrameHeader, usize)> = None;
     while !s.stopped() {
         s.device.wait();
         if s.device.quit() {
@@ -580,7 +642,7 @@ fn display(
             let mut on = s.screen.lock().unwrap();
             let new = on.ready.take();
             if let Some(p) = &new {
-                on.showing = Some(p.index());
+                on.showing = Some(p.index);
             }
             new
         };
@@ -593,8 +655,7 @@ fn display(
                     wait_us,
                 },
             ));
-            renderer.draw(pictures, p)?;
-            shown = Some(p.header);
+            shown = Some((p.header, p.index));
             let seen = s.now_us() + (s.device.photons().max(0.0) * 1e6) as u64;
             let mut st = s.stats.lock().unwrap();
             st.shown += 1;
@@ -612,12 +673,12 @@ fn display(
         }
         // Without a new picture the last one again: its pose keeps it still in the world
         // while the head moves.
-        if let Some(h) = &shown {
-            s.device.submit(&renderer.texture, &h.pose);
+        if let Some((h, index)) = &shown {
+            s.device.submit(pictures.texture(*index), &h.pose);
         }
     }
-    if let (Some(path), Some(_)) = (save, &shown) {
-        renderer.save(path)?;
+    if let (Some(path), Some((_, index))) = (save, &shown) {
+        pictures.save(gpu, *index, path)?;
         info!(path = %path.display(), "Saved the last picture");
     }
     Ok(())

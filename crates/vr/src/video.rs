@@ -4,6 +4,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr;
+use std::slice;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,8 +24,12 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, s};
 
-/// Decoded pictures in turns: shown, ready, being written, and one to spare.
+/// Pictures in turns: shown, ready, being drawn, and the next one.
 const PICTURES: usize = 4;
+
+/// The grid each eye is drawn with, as in show.hlsl.
+const SIDE: u32 = 64;
+const CELLS: u32 = 2 * SIDE + 1;
 
 /// FFmpeg's `AVD3D11VADeviceContext` (libavutil/hwcontext_d3d11va.h).
 #[repr(C)]
@@ -101,85 +106,65 @@ impl Gpu {
     }
 }
 
-/// A decoded picture the GPU has finished.
+/// A picture the GPU has decoded and drawn.
 pub struct Picture {
-    index: usize,
+    pub index: usize,
     pub frame_id: u32,
     pub header: FrameHeader,
-    /// When it was ready to draw.
+    /// When the GPU finished it.
     pub ready: Instant,
 }
 
 struct Target {
     texture: ID3D11Texture2D,
-    views: [Option<ID3D11ShaderResourceView>; 2],
+    view: Option<ID3D11RenderTargetView>,
+    /// Tells when the GPU has drawn it.
+    done: ID3D11Query,
 }
 
-/// The textures decoded pictures are kept in.
+/// Finished pictures: both eyes side by side, as the headset takes them.
 pub struct Pictures {
     targets: Vec<Target>,
 }
 
 impl Pictures {
     pub fn new(gpu: &Gpu, format: &VideoFormat) -> Result<Self> {
-        let (w, h) = format.size();
-        let (whole, y, uv) = if format.ten_bit {
-            (
-                DXGI_FORMAT_P010,
-                DXGI_FORMAT_R16_UNORM,
-                DXGI_FORMAT_R16G16_UNORM,
-            )
-        } else {
-            (
-                DXGI_FORMAT_NV12,
-                DXGI_FORMAT_R8_UNORM,
-                DXGI_FORMAT_R8G8_UNORM,
-            )
-        };
         let make = || -> Result<Target> {
-            // SAFETY: valid descriptions; the views name the two planes of the format.
+            // SAFETY: valid descriptions.
             unsafe {
-                let mut t = None;
+                let mut texture = None;
                 gpu.device.CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
-                        Width: w,
-                        Height: h,
+                        Width: format.eye[0] * 2,
+                        Height: format.eye[1],
                         MipLevels: 1,
                         ArraySize: 1,
-                        Format: whole,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                         SampleDesc: DXGI_SAMPLE_DESC {
                             Count: 1,
                             Quality: 0,
                         },
                         Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                         ..Default::default()
                     },
                     None,
-                    Some(&mut t),
+                    Some(&mut texture),
                 )?;
-                let texture: ID3D11Texture2D = t.context("no texture")?;
-                let view = |f| -> Result<Option<ID3D11ShaderResourceView>> {
-                    let mut v = None;
-                    gpu.device.CreateShaderResourceView(
-                        &texture,
-                        Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
-                            Format: f,
-                            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                                Texture2D: D3D11_TEX2D_SRV {
-                                    MostDetailedMip: 0,
-                                    MipLevels: 1,
-                                },
-                            },
-                        }),
-                        Some(&mut v),
-                    )?;
-                    Ok(v)
+                let texture: ID3D11Texture2D = texture.context("no texture")?;
+                let mut view = None;
+                gpu.device
+                    .CreateRenderTargetView(&texture, None, Some(&mut view))?;
+                let mut done = None;
+                let query = D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
                 };
+                gpu.device.CreateQuery(&query, Some(&mut done))?;
                 Ok(Target {
-                    views: [view(y)?, view(uv)?],
                     texture,
+                    view,
+                    done: done.context("no query")?,
                 })
             }
         };
@@ -188,17 +173,36 @@ impl Pictures {
         })
     }
 
-    /// One that is neither of `busy`.
-    pub fn free(&self, busy: [Option<usize>; 2]) -> usize {
-        (0..PICTURES)
-            .find(|i| !busy.contains(&Some(*i)))
-            .unwrap_or(0)
+    pub fn texture(&self, index: usize) -> &ID3D11Texture2D {
+        &self.targets[index].texture
     }
-}
 
-impl Picture {
-    pub fn index(&self) -> usize {
-        self.index
+    /// One that is not `busy`.
+    pub fn free(&self, busy: impl Fn(usize) -> bool) -> usize {
+        (0..PICTURES).find(|i| !busy(*i)).unwrap_or(0)
+    }
+
+    /// Until the GPU has drawn picture `index`.
+    pub fn wait(&self, gpu: &Gpu, index: usize) -> Result<()> {
+        let start = Instant::now();
+        let mut finished = 0i32;
+        // (GetData succeeds with S_FALSE, and no data, until then.)
+        // SAFETY: the query is on this device, and its result is a BOOL.
+        while unsafe {
+            gpu.context.GetData(
+                &self.targets[index].done,
+                Some((&raw mut finished).cast()),
+                4,
+                0,
+            )
+        }
+        .is_err()
+            || finished == 0
+        {
+            ensure!(start.elapsed().as_millis() < 500, "the GPU does not answer");
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        Ok(())
     }
 }
 
@@ -207,7 +211,7 @@ pub struct Decoder {
     ctx: *mut ff::AVCodecContext,
     pkt: *mut ff::AVPacket,
     frame: *mut ff::AVFrame,
-    done: ID3D11Query,
+    renderer: Renderer,
     size: (u32, u32),
 }
 
@@ -243,14 +247,8 @@ unsafe extern "C" fn get_format(
 
 impl Decoder {
     pub fn new(gpu: &Gpu, format: &VideoFormat) -> Result<Self> {
-        let mut done = None;
-        let desc = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
-        };
         // SAFETY: valid arguments; the FFmpeg objects are owned by `this`.
         unsafe {
-            gpu.device.CreateQuery(&desc, Some(&mut done))?;
             let codec = ff::avcodec_find_decoder(ff::AVCodecID::AV_CODEC_ID_HEVC);
             ensure!(!codec.is_null(), "FFmpeg has no HEVC decoder");
             let this = Self {
@@ -258,7 +256,7 @@ impl Decoder {
                 ctx: ff::avcodec_alloc_context3(codec),
                 pkt: ff::av_packet_alloc(),
                 frame: ff::av_frame_alloc(),
-                done: done.context("no query")?,
+                renderer: Renderer::new(gpu, format)?,
                 size: format.size(),
             };
             let mut hw = ff::av_hwdevice_ctx_alloc(ff::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA);
@@ -284,15 +282,11 @@ impl Decoder {
         }
     }
 
-    /// Decodes a frame into picture `index` and waits until the GPU is done with it.
-    pub fn decode(
-        &mut self,
-        data: &[u8],
-        frame_id: u32,
-        header: FrameHeader,
-        pictures: &Pictures,
-        index: usize,
-    ) -> Result<Option<Picture>> {
+    /// Decodes a frame, draws it into picture `index`: tells the GPU to, `Pictures::wait` is
+    /// for the end of it. False if the decoder has no picture to give yet. (Drawn
+    /// when it is shown instead, it would get in the way of decoding the next one, which on an
+    /// integrated GPU takes long enough to miss a refresh.)
+    pub fn decode(&mut self, data: &[u8], pictures: &Pictures, index: usize) -> Result<bool> {
         // SAFETY: FFmpeg copies unreferenced packets; the frame's texture is alive until
         // av_frame_unref; both textures are on the same device and format.
         unsafe {
@@ -325,7 +319,7 @@ impl Decoder {
                     back: 1,
                 };
                 self.gpu.context.CopySubresourceRegion(
-                    &pictures.targets[index].texture,
+                    &self.renderer.video,
                     0,
                     0,
                     0,
@@ -338,29 +332,14 @@ impl Decoder {
                 got = true;
             }
             if !got {
-                return Ok(None);
+                return Ok(false);
             }
+            self.renderer.draw(&pictures.targets[index]);
             let c = &self.gpu.context;
-            c.End(&self.done);
+            c.End(&pictures.targets[index].done);
             c.Flush();
-            let mut finished = 0i32;
-            let start = Instant::now();
-            // (GetData succeeds with S_FALSE, and no data, until then.)
-            while c
-                .GetData(&self.done, Some((&raw mut finished).cast()), 4, 0)
-                .is_err()
-                || finished == 0
-            {
-                ensure!(start.elapsed().as_millis() < 500, "the GPU does not answer");
-                std::thread::sleep(std::time::Duration::from_micros(100));
-            }
         }
-        Ok(Some(Picture {
-            index,
-            frame_id,
-            header,
-            ready: Instant::now(),
-        }))
+        Ok(true)
     }
 }
 
@@ -386,11 +365,12 @@ struct Params {
     chroma_zero: f32,
 }
 
-/// Draws decoded pictures into the texture the headset takes.
-pub struct Renderer {
+/// Draws the video as the headset takes it: RGB, with the edges at their full size.
+struct Renderer {
     gpu: Gpu,
-    pub texture: ID3D11Texture2D,
-    target: ID3D11RenderTargetView,
+    /// The decoded frame, where shaders can read it, and views of its two planes.
+    video: ID3D11Texture2D,
+    planes: [Option<ID3D11ShaderResourceView>; 2],
     vertex: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -399,7 +379,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(gpu: &Gpu, format: &VideoFormat) -> Result<Self> {
+    fn new(gpu: &Gpu, format: &VideoFormat) -> Result<Self> {
         let size = (format.eye[0] * 2, format.eye[1]);
         let source = include_str!("show.hlsl");
         let (vs, ps) = (
@@ -427,29 +407,60 @@ impl Renderer {
         // SAFETY: Direct3D calls with valid descriptions and data.
         unsafe {
             let d = &gpu.device;
-            let mut texture = None;
+            let (whole, y, uv) = if format.ten_bit {
+                (
+                    DXGI_FORMAT_P010,
+                    DXGI_FORMAT_R16_UNORM,
+                    DXGI_FORMAT_R16G16_UNORM,
+                )
+            } else {
+                (
+                    DXGI_FORMAT_NV12,
+                    DXGI_FORMAT_R8_UNORM,
+                    DXGI_FORMAT_R8G8_UNORM,
+                )
+            };
+            let (w, h) = format.size();
+            let mut video = None;
             d.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
-                    Width: size.0,
-                    Height: size.1,
+                    Width: w,
+                    Height: h,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Format: whole,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
                         Quality: 0,
                     },
                     Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                     ..Default::default()
                 },
                 None,
-                Some(&mut texture),
+                Some(&mut video),
             )?;
-            let texture = texture.context("no texture")?;
-            let (mut target, mut vertex, mut pixel, mut sampler, mut constants) =
-                (None, None, None, None, None);
-            d.CreateRenderTargetView(&texture, None, Some(&mut target))?;
+            let video: ID3D11Texture2D = video.context("no texture")?;
+            let view = |f| -> Result<Option<ID3D11ShaderResourceView>> {
+                let mut v = None;
+                d.CreateShaderResourceView(
+                    &video,
+                    Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: f,
+                        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                            },
+                        },
+                    }),
+                    Some(&mut v),
+                )?;
+                Ok(v)
+            };
+            let planes = [view(y)?, view(uv)?];
+            let (mut vertex, mut pixel, mut sampler, mut constants) = (None, None, None, None);
             d.CreateVertexShader(blob(&vs), None, Some(&mut vertex))?;
             d.CreatePixelShader(blob(&ps), None, Some(&mut pixel))?;
             d.CreateSamplerState(
@@ -476,8 +487,8 @@ impl Renderer {
             )?;
             Ok(Self {
                 gpu: gpu.clone(),
-                texture,
-                target: target.context("no view")?,
+                video,
+                planes,
                 vertex: vertex.context("no shader")?,
                 pixel: pixel.context("no shader")?,
                 sampler: sampler.context("no sampler")?,
@@ -487,57 +498,58 @@ impl Renderer {
         }
     }
 
-    pub fn draw(&self, pictures: &Pictures, picture: &Picture) -> Result<()> {
+    /// # Safety
+    /// `target` must be on the same device.
+    unsafe fn draw(&self, target: &Target) {
         let c = &self.gpu.context;
         // SAFETY: state and a draw on the protected immediate context, with live objects.
         unsafe {
-            let lock = c.cast::<ID3D11Multithread>()?;
-            lock.Enter();
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vertex, None);
             c.PSSetShader(&self.pixel, None);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             c.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            c.PSSetShaderResources(0, Some(&pictures.targets[picture.index].views));
-            c.OMSetRenderTargets(Some(&[Some(self.target.clone())]), None);
+            c.PSSetShaderResources(0, Some(&self.planes));
+            c.OMSetRenderTargets(Some(slice::from_ref(&target.view)), None);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.size.0 as f32,
                 Height: self.size.1 as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            c.Draw(3, 0);
+            c.Draw(2 * CELLS * CELLS * 6, 0);
             c.OMSetRenderTargets(None, None);
             c.PSSetShaderResources(0, Some(&[None, None]));
-            c.Flush();
-            lock.Leave();
         }
-        Ok(())
     }
+}
 
+impl Pictures {
     /// Saves what the headset is shown.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        let mut out = Vec::with_capacity(w * h * 3);
+    pub fn save(&self, gpu: &Gpu, index: usize, path: &Path) -> Result<()> {
+        let texture = self.texture(index);
+        let (w, h);
+        let mut out;
         // SAFETY: a staging copy, mapped and read within its rows.
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
-            self.texture.GetDesc(&mut desc);
+            texture.GetDesc(&mut desc);
+            (w, h) = (desc.Width as usize, desc.Height as usize);
+            out = Vec::with_capacity(w * h * 3);
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let mut staging = None;
-            self.gpu
-                .device
+            gpu.device
                 .CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.context("no texture")?;
-            self.gpu.context.CopyResource(&staging, &self.texture);
+            gpu.context.CopyResource(&staging, texture);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.gpu
-                .context
+            gpu.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             for y in 0..h {
-                let row = std::slice::from_raw_parts(
+                let row = slice::from_raw_parts(
                     map.pData.cast::<u8>().add(y * map.RowPitch as usize),
                     w * 4,
                 );
@@ -548,7 +560,7 @@ impl Renderer {
                         .flat_map(|p| [p[0], p[1], p[2]]),
                 );
             }
-            self.gpu.context.Unmap(&staging, 0);
+            gpu.context.Unmap(&staging, 0);
         }
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
         let mut enc = png::Encoder::new(file, w as u32, h as u32);
@@ -556,5 +568,57 @@ impl Renderer {
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header()?.write_image_data(&out)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glidedesk_proto::vr::{Headset, StreamSettings};
+
+    /// How far from the exact place, in pixels of the video, the grid of show.hlsl gets.
+    fn worst(edge: f32) -> f32 {
+        let format = VideoFormat::new(
+            &Headset::default(),
+            &StreamSettings {
+                eye: [2016, 2240],
+                edge,
+                center: 0.45,
+                max_bitrate: 200_000_000,
+                ten_bit: true,
+            },
+        );
+        let mut worst = 0f32;
+        for (axis, coded) in [
+            (&format.x[0], format.coded[0]),
+            (&format.x[1], format.coded[0]),
+            (&format.y, format.coded[1]),
+        ] {
+            let [start, end, ..] = axis.constants();
+            let corner = |i: u32| {
+                if i <= SIDE {
+                    start * i as f32 / SIDE as f32
+                } else {
+                    end + (1.0 - end) * (i - SIDE - 1) as f32 / SIDE as f32
+                }
+            };
+            assert_eq!((corner(0), corner(CELLS)), (0.0, 1.0));
+            for cell in 0..CELLS {
+                for part in [0.25, 0.5, 0.75] {
+                    let between = |a: f32, b: f32| a + (b - a) * part;
+                    let (a, b) = (corner(cell), corner(cell + 1));
+                    let line = between(axis.to_video(a), axis.to_video(b));
+                    let curve = axis.to_video(between(a, b));
+                    worst = worst.max((line - curve).abs() * coded as f32);
+                }
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn the_grid_is_fine_enough() {
+        let (usual, least) = (worst(0.45), worst(0.2));
+        assert!(usual < 0.1 && least < 0.5, "{usual} and {least} pixels off");
     }
 }
