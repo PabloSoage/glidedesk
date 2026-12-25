@@ -2126,6 +2126,7 @@ dependencies = [
 name = "glidedesk-tunnel"
 version = "0.6.1"
 dependencies = [
+ "libc",
  "postcard",
  "serde",
  "tokio",

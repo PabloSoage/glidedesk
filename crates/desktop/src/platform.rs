@@ -398,7 +398,7 @@ mod win {
         let _ = PROXY.set(proxy);
         let full = wide(OsStr::new("Full screen"));
         let log = wide(OsStr::new("Show log"));
-        let ports = wide(OsStr::new("Forwarded ports…\tCtrl+Alt+P"));
+        let ports = wide(OsStr::new("Ports and USB devices…\tCtrl+Alt+P"));
         // SAFETY: `hwnd` is the live window; the menu copies the strings.
         unsafe {
             let menu = GetSystemMenu(hwnd, 0);

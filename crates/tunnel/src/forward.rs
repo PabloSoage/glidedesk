@@ -157,6 +157,9 @@ pub struct Policy {
     pub allow: bool,
     /// Listen on addresses other than the loopback (ssh's `GatewayPorts`).
     pub public_listeners: bool,
+    /// Take the client's USB devices. Off unless the owner asks for it: a device reaches
+    /// the kernel's drivers, and everyone who uses the machine.
+    pub usb: bool,
 }
 
 impl Default for Policy {
@@ -164,6 +167,7 @@ impl Default for Policy {
         Self {
             allow: true,
             public_listeners: false,
+            usb: false,
         }
     }
 }
@@ -200,7 +204,6 @@ pub async fn serve(
     mux: Mux,
     mut incoming: mpsc::Receiver<Incoming>,
     policy: Policy,
-    other: impl Fn(Incoming),
 ) {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -236,7 +239,13 @@ pub async fn serve(
                     }
                 });
             }
-            _ => other(inc),
+            Target::Usb(_) if !policy.usb => {
+                inc.refuse("this server does not take USB devices (its --usb allows them)");
+            }
+            Target::Usb(device) => {
+                tasks.spawn(crate::usb::plug(device, inc));
+            }
+            Target::Accepted { .. } => inc.refuse("not a server's request"),
         }
     }
 }
@@ -585,7 +594,7 @@ mod tests {
     fn session(policy: Policy) -> Forwards {
         let (a, b) = tokio::io::duplex(64 << 10);
         let (server, incoming) = Mux::start(b, Side::Server);
-        tokio::spawn(serve(server, incoming, policy, |_| {}));
+        tokio::spawn(serve(server, incoming, policy));
         let forwards = Forwards::default();
         let run = forwards.clone();
         tokio::spawn(async move {
@@ -654,6 +663,7 @@ mod tests {
         let forwards = session(Policy {
             allow: false,
             public_listeners: true,
+            usb: false,
         });
         forwards.add(Forward::parse(Direction::Remote, "45124:localhost:1").unwrap());
         assert!(matches!(settled(&forwards).await, State::Failed(e) if e.contains("not forward")));

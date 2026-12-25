@@ -59,6 +59,10 @@ struct Args {
     /// With --native: as `ssh -R`.
     #[arg(short = 'R', value_parser = Forward::remote)]
     remote: Vec<Forward>,
+    /// Plug a USB device of this side into the server: vendor:product (046d:c52b) or where it
+    /// is plugged in (1-4). Repeatable. For servers with --usb.
+    #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
+    usb: Vec<String>,
 }
 
 /// The video of one monitor other than monitor 0.
@@ -172,6 +176,7 @@ async fn main() -> Result<()> {
             app: a.app,
             monitors,
             forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
+            usb: glidedesk_tunnel::usb::Shares::of(a.usb),
         };
         tokio::spawn(async move {
             glidedesk_client::native::run(opts, shared, rx)
@@ -233,5 +238,6 @@ async fn main() -> Result<()> {
     for (id, m) in &s.others {
         println!("monitor {id}: frames {}, resets {:?}", m.frames, m.resets);
     }
+    glidedesk_tunnel::usb::wait_until_back();
     Ok(())
 }

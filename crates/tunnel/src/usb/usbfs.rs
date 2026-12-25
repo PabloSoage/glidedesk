@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
-use super::ip::{self, CANCELLED, Command, Done, Packet, Reply, Submit};
+use super::ip::{self, CANCELLED, Command, Done, Reply, Submit};
 use crate::mux::UsbDevice;
 
 // linux/usbdevice_fs.h
@@ -406,12 +406,33 @@ impl Device {
             .map(|e| e.3)
     }
 
+    fn set_interface(&mut self, interface: u8, alternate: u8) -> io::Result<()> {
+        let mut arg = SetInterface {
+            interface: u32::from(interface),
+            alternate: u32::from(alternate),
+        };
+        ioctl(&self.fd, SET_INTERFACE, &mut arg)?;
+        self.settings.insert(interface, alternate);
+        Ok(())
+    }
+
     /// Requests that change the state the kernel keeps about the device: it does them, or
     /// it would not know. `None`: an ordinary request.
     fn special(&mut self, s: &Submit) -> Option<io::Result<()>> {
         let [kind, request, value, _, index, index_high, ..] = s.setup;
         let index16 = u16::from_le_bytes([index, index_high]);
         Some(match (kind, request) {
+            // The only one there is, and in use already: its interfaces go back to their
+            // first setting. Setting it again upsets some devices (QEMU does not either).
+            (0x00, 9) if value == self.active && self.configurations.len() == 1 => {
+                let changed: Vec<u8> = self
+                    .settings
+                    .iter()
+                    .filter(|s| *s.1 != 0)
+                    .map(|s| *s.0)
+                    .collect();
+                changed.into_iter().try_for_each(|i| self.set_interface(i, 0))
+            }
             (0x00, 9) => {
                 self.release();
                 let r = ioctl(&self.fd, SET_CONFIGURATION, &mut u32::from(value));
@@ -420,15 +441,7 @@ impl Device {
                 }
                 r.and(self.claim())
             }
-            (0x01, 11) => {
-                let mut arg = SetInterface {
-                    interface: u32::from(index16),
-                    alternate: u32::from(value),
-                };
-                ioctl(&self.fd, SET_INTERFACE, &mut arg).map(|_| {
-                    self.settings.insert(index, value);
-                })
-            }
+            (0x01, 11) => self.set_interface(index, value),
             // CLEAR_FEATURE(ENDPOINT_HALT)
             (0x02, 1) if value == 0 => {
                 ioctl(&self.fd, CLEAR_HALT, &mut u32::from(index16)).map(|_| ())
@@ -542,7 +555,9 @@ where
         }
     }
     let mut device = device;
-    let ready = AsyncFd::with_interest(Ready(device.fd.as_raw_fd()), tokio::io::Interest::WRITABLE)?;
+    let fd = Ready(device.fd.as_raw_fd());
+    // SAFETY: `ready` is dropped before `device`, declared earlier, closes the descriptor.
+    let ready = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::WRITABLE) }?;
     let (mut rd, wr) = tokio::io::split(stream);
     let mut wr = tokio::io::BufWriter::with_capacity(64 << 10, wr);
     let (tx, mut commands) = mpsc::channel(64);
@@ -588,6 +603,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::ip::Packet;
     use super::*;
 
     #[test]

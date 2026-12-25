@@ -19,6 +19,7 @@ use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
 use glidedesk_proto::limit::LOGIN_TIME;
 use glidedesk_tunnel::forward::Forwards;
 use glidedesk_tunnel::mux::{Mux, Side};
+use glidedesk_tunnel::usb::Shares;
 use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, VideoMsg, fec, files, link};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -67,6 +68,8 @@ pub struct NativeOptions {
     pub monitors: Vec<glidedesk_proto::Monitor>,
     /// Ports to forward (servers from version 7); more can be added during the session.
     pub forwards: Forwards,
+    /// USB devices of this side to plug into the server; more can be added at any time.
+    pub usb: Shares,
 }
 
 /// Accepts the server's self-signed certificate if [`Trust`](crate::trust::Trust) does, and
@@ -390,25 +393,49 @@ async fn tunnel(
     token: [u8; 16],
     version: u32,
     forwards: Forwards,
+    usb: Shares,
 ) {
     let mut wait = Duration::from_secs(1);
     loop {
-        forwards.wanted().await;
+        tokio::select! {
+            () = forwards.wanted() => {}
+            () = usb.wanted() => {}
+        }
         if version < 7 {
-            forwards.fail_all("this server is too old to forward ports (it needs glidedesk 0.7)");
+            let reason = "this server is too old for it (it needs glidedesk 0.7)";
+            forwards.fail_all(reason);
+            usb.fail_all(reason);
             continue;
         }
         let up = Instant::now();
         match attach(&host, port, &trust, token).await {
-            Ok(Ok((mux, incoming))) => {
+            Ok(Ok(Tunnel {
+                mux,
+                incoming,
+                takes_usb,
+            })) => {
                 info!("Tunnel open");
-                forwards.run(mux.clone(), incoming).await;
+                let usb = async {
+                    if takes_usb {
+                        usb.run(mux.clone()).await;
+                    }
+                    loop {
+                        usb.wanted().await;
+                        usb.fail_all("this server does not take USB devices (its --usb allows them)");
+                    }
+                };
+                tokio::select! {
+                    // Ends with the connection; refuses each port if the server does.
+                    () = forwards.run(mux.clone(), incoming) => {}
+                    () = usb => {}
+                }
                 mux.close();
                 info!("Tunnel closed");
             }
             Ok(Err(refused)) => {
                 warn!(reason = refused, "The server refused the tunnel");
                 forwards.fail_all(&refused);
+                usb.fail_all(&refused);
                 continue;
             }
             Err(e) => warn!(error = format!("{e:#}"), "No tunnel"),
@@ -422,7 +449,11 @@ async fn tunnel(
     }
 }
 
-type Tunnel = (Mux, mpsc::Receiver<glidedesk_tunnel::mux::Incoming>);
+struct Tunnel {
+    mux: Mux,
+    incoming: mpsc::Receiver<glidedesk_tunnel::mux::Incoming>,
+    takes_usb: bool,
+}
 
 /// Opens it; the inner error is a refusal, which trying again would not change.
 async fn attach(
@@ -444,8 +475,14 @@ async fn attach(
         .await
         .context("no answer")??;
     Ok(match answer {
-        ServerMsg::Attached { ports: true, .. } => Ok(Mux::start(tls, Side::Client)),
-        ServerMsg::Attached { .. } => Err("this server does not forward ports".into()),
+        ServerMsg::Attached { usb, .. } => {
+            let (mux, incoming) = Mux::start(tls, Side::Client);
+            Ok(Tunnel {
+                mux,
+                incoming,
+                takes_usb: usb,
+            })
+        }
         ServerMsg::Denied(reason) => Err(reason),
         other => bail!("unexpected answer {other:?}"),
     })
@@ -503,6 +540,7 @@ async fn session(
         token,
         version,
         opts.forwards.clone(),
+        opts.usb.clone(),
     )));
     sink.lock()
         .unwrap()

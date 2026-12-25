@@ -8,9 +8,10 @@ use std::sync::Arc;
 use egui::{Color32, Vec2};
 use egui_wgpu::ScreenDescriptor;
 use glidedesk_tunnel::forward::{Direction, Forward, Forwards};
+use glidedesk_tunnel::usb::{self, Shares};
 use winit::window::Window;
 
-use crate::ports::Ports;
+use crate::ports::{Ports, Usb};
 use crate::profile::{History, KnownHosts, Profile, config_dir};
 use crate::update::{self, Status};
 use crate::{Args, CodecChoice, decode, platform};
@@ -82,6 +83,7 @@ pub struct Launcher {
     /// Ask for HEVC 4:4:4 (`--yuv444`).
     pub yuv444: bool,
     pub ports: Ports,
+    pub usb: Usb,
     pub history: History,
     pub known_hosts: KnownHosts,
     pub fingerprint: String,
@@ -123,6 +125,7 @@ impl Launcher {
             monitors: String::new(),
             yuv444: false,
             ports: Ports::new(Forwards::default()),
+            usb: Usb::new(Shares::default()),
             history,
             known_hosts,
             fingerprint: String::new(),
@@ -205,6 +208,12 @@ impl Launcher {
             .map(|f| f.parse())
             .collect::<Result<Vec<Forward>, String>>()?;
         self.ports = Ports::new(Forwards::of(forwards));
+        let usb = p
+            .usb
+            .iter()
+            .map(|d| usb::parse_id(d))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.usb = Usb::new(Shares::of(usb));
         self.gpu = match p.gpu.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("amd") => GpuOption::Amd,
             Some("intel") => GpuOption::Intel,
@@ -242,8 +251,13 @@ impl Launcher {
             monitors: self.monitors(),
             yuv444: self.yuv444.then_some(true),
             forwards: self.forwards().map(|f| f.to_string()).collect(),
+            usb: self.usb(),
         };
         p.save_file(path).map_err(|e| format!("{e:#}"))
+    }
+
+    fn usb(&self) -> Vec<String> {
+        self.usb.shares.list().into_iter().map(|s| s.id).collect()
     }
 
     fn forwards(&self) -> impl Iterator<Item = Forward> {
@@ -299,6 +313,7 @@ impl Launcher {
             monitors,
             local,
             remote,
+            usb: self.usb(),
         })
     }
 }
@@ -609,6 +624,10 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                         &mut launcher.clipboard,
                         "Share the clipboard (text, glidedesk protocol)",
                     );
+                });
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!launcher.rdp, |ui| {
+                    ui.group(|ui| launcher.usb.ui(ui));
                 });
             }
 

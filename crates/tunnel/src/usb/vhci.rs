@@ -11,7 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 const CONTROLLER: &str = "/sys/devices/platform/vhci_hcd.0";
 /// Where the daemon takes devices to attach.
-const SOCKET: &str = "/run/glidedesk/usb.sock";
+pub const SOCKET: &str = "/run/glidedesk/usb.sock";
 const MAGIC: &str = "GLIDEDESK-USB 1";
 /// A line of the daemon's protocol.
 const MAX_LINE: usize = 256;

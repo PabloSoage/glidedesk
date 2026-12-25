@@ -1,0 +1,5 @@
+# Lets whoever sits at this computer share its USB devices with a glidedesk server, without
+# root: sudo cp 70-glidedesk-usb.rules /etc/udev/rules.d/ && sudo udevadm control --reload &&
+# sudo udevadm trigger --subsystem-match=usb
+# (Before 73-seat-late.rules, which gives the access the tag asks for.)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", TAG+="uaccess"

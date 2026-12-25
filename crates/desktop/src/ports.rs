@@ -1,12 +1,14 @@
-//! Forwarded ports in the interface: a tab of the connection window, and a window of its own
-//! during the session (Forwarded ports… in the window menu on Windows, Ctrl+Alt+P
+//! Forwarded ports and shared USB devices in the interface: a tab of the connection window, and a window of its own
+//! during the session (Ports and USB devices… in the window menu on Windows, Ctrl+Alt+P
 //! everywhere), where they can be added and removed at any time.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use egui::{Color32, RichText};
 use glidedesk_tunnel::forward::{Direction, Forward, Forwards, State};
+use glidedesk_tunnel::usb::{self, Local, Shares};
 use winit::window::Window;
 
 use crate::launcher::Gui;
@@ -146,12 +148,135 @@ impl Ports {
     }
 }
 
+/// The devices of this computer, looked for in the background.
+type Found = Arc<Mutex<Option<Result<Vec<Local>, String>>>>;
+
+/// How often they are looked for while they are on screen.
+const LOOK_AGAIN: Duration = Duration::from_secs(3);
+
+/// This computer's USB devices, each with its switch.
+pub struct Usb {
+    pub shares: Shares,
+    found: Found,
+    looked: Option<Instant>,
+}
+
+impl Usb {
+    pub fn new(shares: Shares) -> Self {
+        Self {
+            shares,
+            found: Found::default(),
+            looked: None,
+        }
+    }
+
+    fn look(&mut self, ctx: &egui::Context) {
+        if self.looked.is_some_and(|t| t.elapsed() < LOOK_AGAIN) {
+            return;
+        }
+        self.looked = Some(Instant::now());
+        let (found, ctx) = (Arc::clone(&self.found), ctx.clone());
+        std::thread::spawn(move || {
+            let list = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .and_then(|rt| rt.block_on(usb::list()))
+                .map_err(|e| e.to_string());
+            *found.lock().unwrap() = Some(list);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let hint = |t: &str| RichText::new(t).size(11.0).color(Color32::from_gray(160));
+        self.look(ui.ctx());
+        ui.label(RichText::new("USB devices in the server").strong());
+        ui.label(hint(
+            "A device you tick leaves this computer and is plugged into the server, until you \
+             untick it or disconnect. A Bluetooth adapter takes its paired devices along.",
+        ));
+        ui.add_space(4.0);
+        let shares = self.shares.list();
+        let found = self.found.lock().unwrap().clone();
+        let devices = match found {
+            None => {
+                ui.label(hint("Looking for devices…"));
+                Vec::new()
+            }
+            Some(Err(e)) => {
+                ui.colored_label(Color32::from_rgb(220, 160, 40), e);
+                Vec::new()
+            }
+            Some(Ok(l)) if l.is_empty() => {
+                ui.label(hint(if cfg!(windows) {
+                    "None to share. Windows shares the devices bound with usbipd-win: \
+                     usbipd bind --busid … as administrator (usbipd list shows them)."
+                } else {
+                    "No USB devices."
+                }));
+                Vec::new()
+            }
+            Some(Ok(l)) => l,
+        };
+        for d in &devices {
+            let share = shares.iter().find(|s| d.is(&s.id));
+            let mut on = share.is_some();
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut on, &d.name)
+                    .on_hover_text(format!("{} at {}", d.id(), d.bus_id))
+                    .changed()
+                {
+                    match share {
+                        Some(s) => self.shares.remove(&s.id),
+                        // Two alike are told apart by where they are plugged in.
+                        None if devices.iter().filter(|o| o.id() == d.id()).count() > 1 => {
+                            self.shares.add(&d.bus_id, &d.name);
+                        }
+                        None => self.shares.add(&d.id(), &d.name),
+                    }
+                }
+                if d.name != d.kind {
+                    ui.label(hint(d.kind));
+                }
+                if let Some(s) = share {
+                    state(ui, &s.state);
+                }
+            });
+        }
+        // Those of the profile or the command line that are not here now, or are away: on
+        // Windows a device in use is no longer in the list.
+        for s in shares.iter().filter(|s| !devices.iter().any(|d| d.is(&s.id))) {
+            ui.horizontal(|ui| {
+                let mut on = true;
+                if ui.checkbox(&mut on, &s.name).changed() {
+                    self.shares.remove(&s.id);
+                }
+                state(ui, &s.state);
+            });
+        }
+    }
+}
+
+fn state(ui: &mut egui::Ui, state: &State) {
+    match state {
+        State::Waiting => ui.label(
+            RichText::new("waiting for the session")
+                .size(11.0)
+                .color(Color32::from_gray(160)),
+        ),
+        State::Active => ui.colored_label(Color32::from_rgb(50, 180, 50), "in the server"),
+        State::Failed(why) => ui.colored_label(Color32::RED, why),
+    };
+}
+
 /// The window during the session.
 pub struct PortsWindow {
     pub window: Arc<Window>,
     renderer: Renderer,
     gui: Gui,
     ports: Ports,
+    usb: Usb,
 }
 
 impl PortsWindow {
@@ -160,6 +285,7 @@ impl PortsWindow {
         window: Arc<Window>,
         gpu: Option<u32>,
         forwards: Forwards,
+        shares: Shares,
     ) -> Result<Self> {
         let renderer = Renderer::new(instance, Arc::clone(&window), gpu)?;
         let gui = Gui::new(&window, renderer.device(), renderer.format());
@@ -168,6 +294,7 @@ impl PortsWindow {
             renderer,
             gui,
             ports: Ports::new(forwards),
+            usb: Usb::new(shares),
         })
     }
 
@@ -176,10 +303,16 @@ impl PortsWindow {
         let _ = self.gui.on_event(&self.window, event);
         match event {
             WindowEvent::RedrawRequested => {
-                let (gui, ports, window) = (&mut self.gui, &mut self.ports, &self.window);
+                let (gui, window) = (&mut self.gui, &self.window);
+                let (ports, usb) = (&mut self.ports, &mut self.usb);
                 self.renderer.render_frame(|dev, q, view| {
                     gui.draw(window, dev, q, view, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| ports.ui(ui));
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ports.ui(ui);
+                            ui.add_space(8.0);
+                            ui.separator();
+                            usb.ui(ui);
+                        });
                     });
                 });
             }

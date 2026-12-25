@@ -58,6 +58,10 @@ struct Args {
     /// Take a port of this side to the server, as `ssh -R`. Repeatable (native protocol).
     #[arg(short = 'R', value_name = "FORWARD", value_parser = Forward::remote)]
     remote: Vec<Forward>,
+    /// Plug a USB device of this side into the server: vendor:product (046d:c52b) or where it
+    /// is plugged in (1-4). Repeatable. For servers with --usb.
+    #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
+    usb: Vec<String>,
 }
 
 /// The fingerprint given, the one saved, or the user's answer on the terminal.
@@ -236,6 +240,12 @@ fn audio_thread() -> Option<mpsc::Sender<Vec<u8>>> {
 const ICON: &[u8] = include_bytes!("../../../assets/logo/glidedesk-64.rgba");
 
 pub fn main() -> Result<()> {
+    let r = run();
+    glidedesk_tunnel::usb::wait_until_back();
+    r
+}
+
+fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -424,6 +434,7 @@ pub fn main() -> Result<()> {
                     app: a.app,
                     monitors: Vec::new(),
                     forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
+            usb: glidedesk_tunnel::usb::Shares::of(a.usb),
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await

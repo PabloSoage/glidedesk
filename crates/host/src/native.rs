@@ -709,15 +709,13 @@ where
     };
     let attached = ServerMsg::Attached {
         ports: policy.allow,
-        usb: false,
+        usb: policy.usb,
     };
     glidedesk_proto::write_msg(&mut stream, &attached).await?;
     info!(%peer, "Tunnel open");
     let (mux, incoming) = Mux::start(stream, Side::Server);
     tokio::select! {
-        () = forward::serve(mux.clone(), incoming, policy, |inc| {
-            inc.refuse("this server does not take that");
-        }) => {}
+        () = forward::serve(mux.clone(), incoming, policy) => {}
         // Only an error: nothing is ever sent, the sender goes with the session.
         _ = alive.changed() => {}
     }
@@ -747,7 +745,14 @@ where
     let logged_in = pending.is_none();
     if let ClientMsg::Attach { token } = first {
         drop(pending);
-        return tunnel(stream, token, peer, shared, front.forward, post_quantum).await;
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut policy = front.forward;
+        // The daemon attaches devices for its sessions if it was told to.
+        #[cfg(target_os = "linux")]
+        if logged_in {
+            policy.usb |= Path::new(glidedesk_tunnel::usb::vhci::SOCKET).exists();
+        }
+        return tunnel(stream, token, peer, shared, policy, post_quantum).await;
     }
     let (mut rd, mut wr) = tokio::io::split(stream);
     let ClientMsg::Hello {

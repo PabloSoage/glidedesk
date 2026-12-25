@@ -33,6 +33,9 @@ pub struct Profile {
     /// (`-L`), `remote:…` takes one of this side there (`-R`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forwards: Vec<String>,
+    /// USB devices to plug into the server: `046d:c52b`, or where it is plugged in (`1-4`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb: Vec<String>,
 }
 
 impl Profile {
@@ -118,6 +121,7 @@ mod tests {
             monitors: Some("1,2".into()),
             yuv444: Some(true),
             forwards: vec!["local:8080:localhost:80".into()],
+            usb: vec!["046d:c52b".into()],
         };
 
         let temp_dir = std::env::temp_dir().join(format!("glidedesk-test-{}", std::process::id()));
@@ -137,6 +141,7 @@ mod tests {
         assert_eq!(loaded.clipboard, Some(false));
         assert_eq!(loaded.monitors.as_deref(), Some("1,2"));
         assert_eq!(loaded.forwards, ["local:8080:localhost:80"]);
+        assert_eq!(loaded.usb, ["046d:c52b"]);
         assert_eq!(
             loaded.fingerprint.as_deref(),
             Some("eeeecd4bc30d461bd13e236cb674a734b3f2198ccf60ccfac11fe740c4ee9573")

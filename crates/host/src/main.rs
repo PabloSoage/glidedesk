@@ -195,6 +195,11 @@ enum Command {
         /// loopback.
         #[arg(long, conflicts_with = "no_port_forward")]
         forward_public: bool,
+        /// Let native clients plug their USB devices into this machine (`glidedesk --usb`):
+        /// they reach its drivers and all of its users. On Linux it takes root (or the
+        /// daemon's --usb), on Windows usbip-win2.
+        #[arg(long)]
+        usb: bool,
         /// Also serve Moonlight clients (GameStream: 47989/tcp, 47984/tcp, RTSP 48010/tcp,
         /// video 47998/udp, control and input 47999/udp, sound 48000/udp).
         #[arg(long)]
@@ -246,6 +251,10 @@ enum Command {
         /// The systemd template unit of a user's session (`NAME@USER.service`).
         #[arg(long, default_value = "glidedesk-session")]
         session_unit: String,
+        /// Let clients plug their USB devices into this machine (`glidedesk --usb`), in any
+        /// session: they reach its drivers and all of its users.
+        #[arg(long)]
+        usb: bool,
     },
     /// Run as a Windows service (as SYSTEM), so that the lock screen, the sign-in screen and
     /// UAC prompts are seen and used too.
@@ -392,6 +401,7 @@ async fn main() -> Result<()> {
             gamestream_port,
             no_port_forward,
             forward_public,
+            usb,
             auth,
             tls_cert,
             tls_key,
@@ -493,6 +503,7 @@ async fn main() -> Result<()> {
                 forward: glidedesk_tunnel::forward::Policy {
                     allow: !no_port_forward,
                     public_listeners: forward_public,
+                    usb,
                 },
                 #[cfg(target_os = "windows")]
                 virtual_display,
@@ -508,6 +519,7 @@ async fn main() -> Result<()> {
             tls_cert,
             tls_key,
             session_unit,
+            usb,
         } => {
             if let (Some(cert), Some(key)) = (&tls_cert, &tls_key) {
                 rdp::install_identity(&state_dir, cert, key)?;
@@ -518,6 +530,7 @@ async fn main() -> Result<()> {
                 gpus,
                 pins: pin_gpu,
                 session_unit,
+                usb,
             })
             .await
         }

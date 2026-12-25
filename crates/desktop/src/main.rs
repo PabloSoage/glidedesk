@@ -39,6 +39,7 @@ use glidedesk_client::gfx::{SharedSink, VideoCodec};
 use glidedesk_client::session::Input;
 use glidedesk_client::trust::{self, Trust};
 use glidedesk_tunnel::forward::{Direction, Forward, Forwards};
+use glidedesk_tunnel::usb::Shares;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;
@@ -122,6 +123,10 @@ struct Args {
     /// Take a port of this side to the server, as `ssh -R`. Repeatable.
     #[arg(short = 'R', value_name = "FORWARD", value_parser = Forward::remote)]
     remote: Vec<Forward>,
+    /// Plug a USB device of this side into the server: vendor:product (046d:c52b) or where it
+    /// is plugged in (1-4). Repeatable. For servers with --usb.
+    #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
+    usb: Vec<String>,
 }
 
 /// Which monitors of this computer show the desktop (`--monitors`).
@@ -239,6 +244,11 @@ fn apply_profile(args: &mut Args, prof: profile::Profile) -> Result<()> {
             Direction::Remote => args.remote.push(f),
         }
     }
+    for d in prof.usb {
+        let id = glidedesk_tunnel::usb::parse_id(&d)
+            .map_err(|e| anyhow::anyhow!("usb in the profile: {e}"))?;
+        args.usb.push(id);
+    }
     if let Some(m) = prof.monitors.filter(|m| !m.trim().is_empty()) {
         args.monitors = Some(
             parse_monitors(&m)
@@ -312,6 +322,7 @@ struct App {
     layout: Vec<glidedesk_proto::Monitor>,
     /// The session's forwarded ports, and the window that shows them, if open.
     forwards: Forwards,
+    usb: Shares,
     ports: Option<ports::PortsWindow>,
     ports_drawn: Instant,
 }
@@ -324,7 +335,7 @@ impl App {
             return;
         }
         if self.args.rdp {
-            platform::show_error("Forwarding ports needs the glidedesk protocol, not RDP");
+            platform::show_error("Ports and USB devices need the glidedesk protocol, not RDP");
             return;
         }
         if let Some(p) = &self.ports {
@@ -335,22 +346,23 @@ impl App {
             return;
         };
         let attrs = Window::default_attributes()
-            .with_title("glidedesk - Forwarded ports")
+            .with_title("glidedesk - Ports and USB devices")
             .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok())
-            .with_inner_size(LogicalSize::new(480.0, 360.0));
+            .with_inner_size(LogicalSize::new(520.0, 560.0));
         let opened = el
             .create_window(attrs)
             .map_err(anyhow::Error::from)
             .and_then(|w| {
                 let forwards = self.forwards.clone();
-                ports::PortsWindow::new(instance, Arc::new(w), self.args.gpu, forwards)
+                let usb = self.usb.clone();
+                ports::PortsWindow::new(instance, Arc::new(w), self.args.gpu, forwards, usb)
             });
         match opened {
             Ok(p) => {
                 p.window.request_redraw();
                 self.ports = Some(p);
             }
-            Err(e) => platform::show_error(&format!("Forwarded ports: {e:#}")),
+            Err(e) => platform::show_error(&format!("Ports and USB devices: {e:#}")),
         }
     }
 
@@ -525,6 +537,8 @@ impl App {
         let a = self.args.clone();
         self.forwards = Forwards::of(a.local.iter().chain(&a.remote).cloned());
         let forwards = self.forwards.clone();
+        self.usb = Shares::of(a.usb.iter().cloned());
+        let usb = self.usb.clone();
         let (w, h) = (size.width.max(200) & !1, size.height.max(200) & !1);
         // The monitor's rate, so the session runs as fast as this screen shows frames.
         let refresh = self
@@ -592,6 +606,7 @@ impl App {
                     app: a.app,
                     monitors,
                     forwards,
+                    usb,
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await
@@ -1169,11 +1184,15 @@ fn main() -> Result<()> {
         screens: Vec::new(),
         layout: Vec::new(),
         forwards: Forwards::default(),
+        usb: Shares::default(),
         ports: None,
         ports_drawn: Instant::now(),
     };
-    event_loop.run_app(&mut app)?;
-    Ok(())
+    let r = event_loop.run_app(&mut app);
+    // The session ends with it.
+    drop(app);
+    glidedesk_tunnel::usb::wait_until_back();
+    Ok(r?)
 }
 
 #[cfg(test)]

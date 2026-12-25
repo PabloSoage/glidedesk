@@ -87,6 +87,8 @@ pub struct Options {
     pub pins: Vec<(String, usize)>,
     /// The template unit of a user's session: `NAME@USER.service`.
     pub session_unit: String,
+    /// Attach the USB devices of the sessions' clients.
+    pub usb: bool,
 }
 
 /// Accounts below this are system accounts (the usual `UID_MIN`): they get no session.
@@ -222,6 +224,18 @@ pub async fn run(opts: Options) -> Result<()> {
     let relay = Relay::bind(opts.bind)?;
     tokio::spawn(Arc::clone(&relay).from_clients());
     info!(bind = %opts.bind, gpus = ?opts.gpus, "Listening for native clients (system daemon)");
+    // Hosts look at whether the socket is there: one from before must not stay.
+    let _ = std::fs::remove_file(glidedesk_tunnel::usb::vhci::SOCKET);
+    if opts.usb {
+        let relay = Arc::clone(&relay);
+        tokio::spawn(async move {
+            // Only users with a client on: the device can only be that client's.
+            let with_client = move |uid| relay.has_client(uid);
+            if let Err(e) = glidedesk_tunnel::usb::vhci::serve_hosts(with_client).await {
+                warn!(%e, "No USB devices from clients");
+            }
+        });
+    }
     let daemon = Arc::new(Daemon {
         opts,
         tls,
@@ -561,6 +575,10 @@ impl Relay {
             id,
             task,
         })
+    }
+
+    fn has_client(&self, uid: u32) -> bool {
+        self.routes.lock().unwrap().iter().any(|r| r.uid == uid)
     }
 
     /// The user whose session has this token.
