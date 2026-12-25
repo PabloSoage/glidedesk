@@ -418,6 +418,8 @@ impl Shares {
                 this.set(&id, None, State::Failed(why));
             }
             #[cfg(not(target_os = "android"))]
+            let mut failures = 0u32;
+            #[cfg(not(target_os = "android"))]
             loop {
                 let found = match list().await {
                     Ok(l) => l.into_iter().find(|d| d.is(&id)),
@@ -443,13 +445,19 @@ impl Shares {
                 let r = usbip::share(&d, &mux).await;
                 match r {
                     // Unplugged, or the server's side ended: look for it again.
-                    Ok(()) => info!(device = d.name, "USB device back here"),
+                    Ok(()) => {
+                        info!(device = d.name, "USB device back here");
+                        failures = 0;
+                    }
                     Err(e) => {
                         warn!(device = d.name, %e, "USB device not shared");
                         this.set(&id, None, State::Failed(e.to_string()));
+                        failures += 1;
                     }
                 }
-                tokio::time::sleep(LOOK_AGAIN).await;
+                // Each attempt takes the device from this computer for a moment: after
+                // some failures in a row, less and less often (a minute at most).
+                tokio::time::sleep(LOOK_AGAIN * (1 << failures.min(5))).await;
             }
         })
         .abort_handle()
