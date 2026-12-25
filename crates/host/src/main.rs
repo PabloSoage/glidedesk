@@ -188,6 +188,13 @@ enum Command {
         /// queue short (lower latency); higher ones absorb network jitter.
         #[arg(long, default_value_t = 2)]
         max_in_flight: u32,
+        /// Do not let native clients forward ports through the session (`glidedesk -L`, `-R`).
+        #[arg(long)]
+        no_port_forward: bool,
+        /// Let them listen (`-R`) on this machine's network addresses too, not only on its
+        /// loopback.
+        #[arg(long, conflicts_with = "no_port_forward")]
+        forward_public: bool,
         /// Also serve Moonlight clients (GameStream: 47989/tcp, 47984/tcp, RTSP 48010/tcp,
         /// video 47998/udp, control and input 47999/udp, sound 48000/udp).
         #[arg(long)]
@@ -331,8 +338,8 @@ enum ServiceAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // The workspace enables more than one rustls crypto provider; pick one explicitly.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // For the libraries that take the process-wide one (IronRDP).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -383,6 +390,8 @@ async fn main() -> Result<()> {
             max_in_flight,
             gamestream,
             gamestream_port,
+            no_port_forward,
+            forward_public,
             auth,
             tls_cert,
             tls_key,
@@ -481,6 +490,10 @@ async fn main() -> Result<()> {
                         std::net::SocketAddr::new(bind.ip(), gamestream_port - 5),
                     )
                 }),
+                forward: glidedesk_tunnel::forward::Policy {
+                    allow: !no_port_forward,
+                    public_listeners: forward_public,
+                },
                 #[cfg(target_os = "windows")]
                 virtual_display,
             })

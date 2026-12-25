@@ -4,8 +4,11 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result, bail};
 use ironrdp_async::FramedWrite as _;
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
 use ironrdp_connector::{
-    ClientConnector, Config, ConnectorResult, Credentials, DesktopSize, ServerName,
+    AudioPlaybackMode, ClientConnector, Config, ConnectorResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
@@ -80,6 +83,8 @@ impl ironrdp_async::NetworkClient for NoNetwork {
     }
 }
 
+// `Config` has no default, so its deprecated field must be named too.
+#[expect(deprecated)]
 fn config(o: &ConnectOptions) -> Config {
     Config {
         credentials: Credentials::UsernamePassword {
@@ -118,6 +123,8 @@ fn config(o: &ConnectOptions) -> Config {
         request_data: None,
         autologon: false,
         enable_audio_playback: false,
+        audio_playback_mode: Some(AudioPlaybackMode::Disabled),
+        redirect_multiple_audio_devices: false,
         enable_audio_capture: false,
         compression_type: None,
         pointer_software_rendering: false,
@@ -125,9 +132,16 @@ fn config(o: &ConnectOptions) -> Config {
         support_dyn_vc_gfx_protocol: true,
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,
@@ -181,6 +195,7 @@ pub async fn run(
         None,
     )
     .await
+    .and_then(ironrdp_connector::ConnectionOutcome::into_connected)
     .context("RDP connection")?;
     info!(
         width = result.desktop_size.width,
@@ -204,6 +219,7 @@ pub async fn run(
         pointer_software_rendering: result.pointer_software_rendering,
     }
     .build();
+    let activation = result.activation_factory;
     let mut keys = Database::new();
     // The size we want, sent once Display Control is open: IronRDP's connector echoes the
     // server's size in the capability exchange, so this is how the client gets its own.
@@ -244,8 +260,18 @@ pub async fn run(
                 }
             }
         };
-        if write_outputs(&mut framed, outputs).await? {
-            break;
+        match write_outputs(&mut framed, outputs).await? {
+            After::Continue => {}
+            After::Ended => break,
+            After::Reactivate => {
+                let size = reactivate(&mut framed, &mut stage, activation.create()).await?;
+                info!(width = size.width, height = size.height, "Session reactivated");
+                image = DecodedImage::new(
+                    ironrdp_graphics::image_processing::PixelFormat::RgbA32,
+                    size.width,
+                    size.height,
+                );
+            }
         }
         if let Some((w, h)) = wanted
             && let Some(frame) = stage.encode_resize(w, h, None, None)
@@ -301,11 +327,64 @@ fn operations(ev: Input) -> Vec<Operation> {
     }
 }
 
-/// Writes responses; returns true when the session ended.
+/// What the server's last PDU asks for, besides the responses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Continue,
+    Ended,
+    /// The server deactivated the session to start it again (MS-RDPBCGR 1.3.1.3), which it
+    /// does to change the desktop's size.
+    Reactivate,
+}
+
+/// The capability exchange that follows a Deactivate All PDU; returns the new desktop size.
+async fn reactivate<S>(
+    framed: &mut ironrdp_tokio::TokioFramed<S>,
+    stage: &mut ActiveStage,
+    mut sequence: ConnectionActivationSequence,
+) -> Result<DesktopSize>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
+{
+    let mut buf = ironrdp_core::WriteBuf::new();
+    loop {
+        ironrdp_async::single_sequence_step(framed, &mut sequence, &mut buf)
+            .await
+            .context("reactivating the session")?;
+        match sequence.connection_activation_state() {
+            ConnectionActivationState::Finalized {
+                desktop_size,
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+                static_channel_chunk_size,
+                ..
+            } => {
+                if !stage.reactivate(
+                    sequence.io_channel_id(),
+                    sequence.user_channel_id(),
+                    share_id,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                    static_channel_chunk_size,
+                ) {
+                    bail!("the server sent an invalid channel chunk size");
+                }
+                return Ok(desktop_size);
+            }
+            ConnectionActivationState::Redirected { .. } => {
+                bail!("the server redirected the session, which is not supported")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Writes responses.
 async fn write_outputs<S>(
     framed: &mut ironrdp_tokio::TokioFramed<S>,
     outputs: Vec<ActiveStageOutput>,
-) -> Result<bool>
+) -> Result<After>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
 {
@@ -314,13 +393,11 @@ where
             ActiveStageOutput::ResponseFrame(frame) => framed.write_all(&frame).await?,
             ActiveStageOutput::Terminate(reason) => {
                 info!(?reason, "Session ended");
-                return Ok(true);
+                return Ok(After::Ended);
             }
-            ActiveStageOutput::DeactivateAll => {
-                bail!("deactivation-reactivation is not supported yet")
-            }
+            ActiveStageOutput::DeactivateAll => return Ok(After::Reactivate),
             _ => {}
         }
     }
-    Ok(false)
+    Ok(After::Continue)
 }

@@ -21,6 +21,7 @@ mod launcher;
 #[cfg(not(windows))]
 mod linux;
 mod platform;
+mod ports;
 mod profile;
 mod render;
 #[cfg(windows)]
@@ -37,13 +38,14 @@ use clap::Parser;
 use glidedesk_client::gfx::{SharedSink, VideoCodec};
 use glidedesk_client::session::Input;
 use glidedesk_client::trust::{self, Trust};
+use glidedesk_tunnel::forward::{Direction, Forward, Forwards};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize, Size};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{CustomCursor, Fullscreen, Icon, Window, WindowId};
 
@@ -111,6 +113,15 @@ struct Args {
     /// Native protocol, servers from version 5.
     #[arg(long, value_parser = parse_monitors)]
     monitors: Option<MonitorChoice>,
+    /// Bring a port of the server's side here, as `ssh -L`: PORT, PORT:HOST:PORT or
+    /// ADDRESS:PORT:HOST:PORT (HOST as the server sees it; without an address, only this
+    /// computer can use it). Repeatable. Native protocol, servers from version 7; the ports
+    /// go through a post-quantum encrypted tunnel of the session.
+    #[arg(short = 'L', value_name = "FORWARD", value_parser = Forward::local)]
+    local: Vec<Forward>,
+    /// Take a port of this side to the server, as `ssh -R`. Repeatable.
+    #[arg(short = 'R', value_name = "FORWARD", value_parser = Forward::remote)]
+    remote: Vec<Forward>,
 }
 
 /// Which monitors of this computer show the desktop (`--monitors`).
@@ -194,6 +205,9 @@ fn apply_profile(args: &mut Args, prof: profile::Profile) -> Result<()> {
     if let Some(fs) = prof.fullscreen {
         args.fullscreen = fs;
     }
+    if let Some(y) = prof.yuv444 {
+        args.yuv444 = y;
+    }
     if let Some(m) = prof.mute {
         args.mute = m;
     }
@@ -216,6 +230,15 @@ fn apply_profile(args: &mut Args, prof: profile::Profile) -> Result<()> {
         args.gpu =
             Some(parse_vendor(&g).map_err(|e| anyhow::anyhow!("gpu = {g:?} in the profile: {e}"))?);
     }
+    for f in prof.forwards {
+        let f: Forward = f
+            .parse()
+            .map_err(|e| anyhow::anyhow!("forwards in the profile: {e}"))?;
+        match f.direction {
+            Direction::Local => args.local.push(f),
+            Direction::Remote => args.remote.push(f),
+        }
+    }
     if let Some(m) = prof.monitors.filter(|m| !m.trim().is_empty()) {
         args.monitors = Some(
             parse_monitors(&m)
@@ -234,37 +257,24 @@ fn trust_for(a: &Args, host: &str, port: u16) -> Result<Trust, String> {
             confirm: None,
         });
     }
-    let (host, protocol) = (host.to_owned(), if a.rdp { "RDP" } else { "glidedesk" });
-    Ok(Trust {
-        pinned: profile::KnownHosts::load().get(&host, port),
-        confirm: Some(Arc::new(move |fp| {
-            let ok = platform::confirm(&format!(
-                "First connection to {host}:{port} ({protocol}).
-
-\n                 Server certificate SHA-256:
-{}
-
-\n                 Compare it with the one the server logs at start (or its owner gives you). Trust this server?",
-                trust::hex(fp)
-            ));
-            if ok {
-                let mut known = profile::KnownHosts::load();
-                known.set(&host, port, fp);
-                if let Err(e) = known.save() {
-                    warn!(
-                        error = format!("{e:#}"),
-                        "Could not save the server fingerprint"
-                    );
-                }
-            }
-            ok
-        })),
-    })
+    let (name, protocol) = (host.to_owned(), if a.rdp { "RDP" } else { "glidedesk" });
+    Ok(glidedesk_client::known::trust(host, port, move |fp| {
+        platform::confirm(&format!(
+            "First connection to {name}:{port} ({protocol}).\n\n\
+             Server certificate SHA-256:\n{}\n\n\
+             Compare it with the one the server logs at start (or its owner gives you). \
+             Trust this server?",
+            trust::hex(fp)
+        ))
+    }))
 }
 
 /// Wait this long after the last window resize before asking the server for the new size
 /// (each change rebuilds the encoder and starts with an IDR).
 const RESIZE_SETTLE: Duration = Duration::from_millis(250);
+
+/// How often the window of the forwarded ports is drawn again.
+const PORTS_REFRESH: Duration = Duration::from_millis(500);
 
 /// The window on a further monitor of this computer (`--monitors`).
 struct Screen {
@@ -300,9 +310,50 @@ struct App {
     /// The monitors of the remote desktop as the server set them up; empty or one: the
     /// desktop is the window's.
     layout: Vec<glidedesk_proto::Monitor>,
+    /// The session's forwarded ports, and the window that shows them, if open.
+    forwards: Forwards,
+    ports: Option<ports::PortsWindow>,
+    ports_drawn: Instant,
 }
 
 impl App {
+    /// Opens the window of the forwarded ports, or brings it to the front.
+    fn show_ports(&mut self, el: &ActiveEventLoop) {
+        // The connection window has a tab for them.
+        if self.launcher_state.is_some() {
+            return;
+        }
+        if self.args.rdp {
+            platform::show_error("Forwarding ports needs the glidedesk protocol, not RDP");
+            return;
+        }
+        if let Some(p) = &self.ports {
+            p.window.focus_window();
+            return;
+        }
+        let Some(instance) = &self.instance else {
+            return;
+        };
+        let attrs = Window::default_attributes()
+            .with_title("glidedesk - Forwarded ports")
+            .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok())
+            .with_inner_size(LogicalSize::new(480.0, 360.0));
+        let opened = el
+            .create_window(attrs)
+            .map_err(anyhow::Error::from)
+            .and_then(|w| {
+                let forwards = self.forwards.clone();
+                ports::PortsWindow::new(instance, Arc::new(w), self.args.gpu, forwards)
+            });
+        match opened {
+            Ok(p) => {
+                p.window.request_redraw();
+                self.ports = Some(p);
+            }
+            Err(e) => platform::show_error(&format!("Forwarded ports: {e:#}")),
+        }
+    }
+
     fn send(&self, i: Input) {
         if let Some(tx) = &self.input {
             let _ = tx.send(i);
@@ -472,6 +523,8 @@ impl App {
         }
         self.input = Some(tx);
         let a = self.args.clone();
+        self.forwards = Forwards::of(a.local.iter().chain(&a.remote).cloned());
+        let forwards = self.forwards.clone();
         let (w, h) = (size.width.max(200) & !1, size.height.max(200) & !1);
         // The monitor's rate, so the session runs as fast as this screen shows frames.
         let refresh = self
@@ -538,6 +591,7 @@ impl App {
                     trust,
                     app: a.app,
                     monitors,
+                    forwards,
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await
@@ -781,6 +835,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::ShowLog => platform::open_log(),
+            Event::ShowPorts => self.show_ports(el),
         }
     }
 
@@ -883,6 +938,15 @@ impl ApplicationHandler<Event> for App {
             return;
         }
 
+        if let Some(p) = self.ports.as_mut().filter(|p| p.window.id() == id) {
+            if event == WindowEvent::CloseRequested {
+                self.ports = None;
+            } else {
+                p.on_event(&event);
+            }
+            return;
+        }
+
         // The main window, or the window on a further monitor (`screen`).
         let screen = self.screens.iter().position(|s| s.window.id() == id);
         if screen.is_none() && id != window.id() {
@@ -957,6 +1021,13 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
+                // Ctrl+Alt+P is ours: the keys held so far are released in the session.
+                let held = |code: u8| self.pressed.iter().any(|&(c, _)| c == code);
+                if pressed && event.physical_key == KeyCode::KeyP && held(0x1d) && held(0x38) {
+                    self.release_all();
+                    self.show_ports(el);
+                    return;
+                }
                 if let PhysicalKey::Code(code) = event.physical_key
                     && let Some((sc, ext)) = keymap::scancode(code)
                 {
@@ -994,6 +1065,15 @@ impl ApplicationHandler<Event> for App {
                 el.set_control_flow(ControlFlow::WaitUntil(at + RESIZE_SETTLE));
                 return;
             }
+        }
+        // What the ports window shows changes by itself.
+        if let Some(p) = &self.ports {
+            if self.ports_drawn.elapsed() >= PORTS_REFRESH {
+                self.ports_drawn = Instant::now();
+                p.window.request_redraw();
+            }
+            el.set_control_flow(ControlFlow::WaitUntil(self.ports_drawn + PORTS_REFRESH));
+            return;
         }
         el.set_control_flow(ControlFlow::Wait);
     }
@@ -1088,6 +1168,9 @@ fn main() -> Result<()> {
         closing: false,
         screens: Vec::new(),
         layout: Vec::new(),
+        forwards: Forwards::default(),
+        ports: None,
+        ports_drawn: Instant::now(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())

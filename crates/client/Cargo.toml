@@ -19,22 +19,25 @@ clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-async = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e", features = ["rustls-ring"] }
-ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-glidedesk-proto = { path = "../proto" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-async = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df", features = ["rustls-aws-lc-rs"] }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+glidedesk-proto = { path = "../proto", features = ["tls"] }
+glidedesk-tunnel = { path = "../tunnel" }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 x509-cert = { version = "0.3", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }

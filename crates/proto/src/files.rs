@@ -18,6 +18,12 @@ pub const CHUNK: u32 = 256 << 10;
 /// Entries offered at most (folders walked).
 pub const MAX_ENTRIES: usize = 50_000;
 
+/// Total size of a list, which may come from the other side: sizes that overflow count as
+/// too large, not as small.
+pub fn total(entries: &[FileEntry]) -> u64 {
+    entries.iter().fold(0, |n, e| n.saturating_add(e.size))
+}
+
 /// Our copied files and folders, flattened.
 #[derive(Debug, Default)]
 pub struct Offer {
@@ -64,7 +70,7 @@ impl Offer {
 
     /// Total bytes of the files.
     pub fn bytes(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        total(&self.entries)
     }
 
     /// Up to `len` bytes (at most [`CHUNK`]) of entry `index` from `offset`.
@@ -112,7 +118,7 @@ pub fn safe_join(dir: &Path, rel: &str) -> io::Result<PathBuf> {
             _ => return Err(io::Error::other(format!("unsafe path {rel:?}"))),
         }
         // Windows would read these as a stream or a device.
-        if part.contains(':') || part.contains('\\') {
+        if part.contains([':', '\\', '\0']) || (cfg!(windows) && reserved_on_windows(part)) {
             return Err(io::Error::other(format!("unsafe path {rel:?}")));
         }
     }
@@ -120,6 +126,23 @@ pub fn safe_join(dir: &Path, rel: &str) -> io::Result<PathBuf> {
         return Err(io::Error::other("empty path"));
     }
     Ok(out)
+}
+
+/// Names Windows opens as a device (`NUL`, `com1.txt`), or as another file (it drops dots
+/// and spaces at the end).
+fn reserved_on_windows(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|d| {
+            stem.strip_prefix(d).is_some_and(|n| {
+                let mut c = n.chars();
+                matches!(c.next(), Some('0'..='9' | '¹' | '²' | '³')) && c.next().is_none()
+            })
+        })
 }
 
 /// Fetches the other side's files into a folder, range by range.
@@ -140,6 +163,9 @@ pub struct Download {
 impl Download {
     /// Checks every path and creates the folders up front.
     pub fn new(dir: &Path, id: u32, entries: Vec<FileEntry>) -> io::Result<Self> {
+        if entries.len() > MAX_ENTRIES {
+            return Err(io::Error::other(format!("more than {MAX_ENTRIES} files")));
+        }
         std::fs::create_dir_all(dir)?;
         for e in &entries {
             let path = safe_join(dir, &e.path)?;
@@ -271,6 +297,26 @@ mod tests {
         for bad in ["../x", "a/../../x", "/etc/passwd", "", "a/c:x", "a\\..\\x"] {
             assert!(safe_join(d, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn device_names() {
+        for bad in ["NUL", "nul.txt", "Com1", "LPT9.a.b", "x.", "x ", "aux .c", "com¹"] {
+            assert!(reserved_on_windows(bad), "{bad}");
+        }
+        for ok in ["null", "com", "com10", "a.nul", "console.log", ".bashrc"] {
+            assert!(!reserved_on_windows(ok), "{ok}");
+        }
+    }
+
+    #[test]
+    fn sizes_that_overflow_are_large() {
+        let e = |size| FileEntry {
+            path: "a".into(),
+            size,
+            dir: false,
+        };
+        assert_eq!(total(&[e(u64::MAX), e(2)]), u64::MAX);
     }
 
     #[test]

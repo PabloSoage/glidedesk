@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use egui::{Color32, Vec2};
 use egui_wgpu::ScreenDescriptor;
+use glidedesk_tunnel::forward::{Direction, Forward, Forwards};
 use winit::window::Window;
 
+use crate::ports::Ports;
 use crate::profile::{History, KnownHosts, Profile, config_dir};
 use crate::update::{self, Status};
 use crate::{Args, CodecChoice, decode, platform};
@@ -19,6 +21,7 @@ pub enum Tab {
     Display,
     Performance,
     LocalResources,
+    Ports,
     Advanced,
 }
 
@@ -76,6 +79,9 @@ pub struct Launcher {
     pub app: String,
     /// Monitors to show the desktop on (`--monitors`; empty: the window).
     pub monitors: String,
+    /// Ask for HEVC 4:4:4 (`--yuv444`).
+    pub yuv444: bool,
+    pub ports: Ports,
     pub history: History,
     pub known_hosts: KnownHosts,
     pub fingerprint: String,
@@ -115,6 +121,8 @@ impl Launcher {
             clipboard: true,
             app: String::new(),
             monitors: String::new(),
+            yuv444: false,
+            ports: Ports::new(Forwards::default()),
             history,
             known_hosts,
             fingerprint: String::new(),
@@ -190,6 +198,13 @@ impl Launcher {
         self.clipboard = p.clipboard.unwrap_or(true);
         self.app = p.app.unwrap_or_default();
         self.monitors = p.monitors.unwrap_or_default();
+        self.yuv444 = p.yuv444.unwrap_or(false);
+        let forwards = p
+            .forwards
+            .iter()
+            .map(|f| f.parse())
+            .collect::<Result<Vec<Forward>, String>>()?;
+        self.ports = Ports::new(Forwards::of(forwards));
         self.gpu = match p.gpu.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("amd") => GpuOption::Amd,
             Some("intel") => GpuOption::Intel,
@@ -225,8 +240,14 @@ impl Launcher {
             clipboard: (!self.clipboard).then_some(false),
             app: self.app(),
             monitors: self.monitors(),
+            yuv444: self.yuv444.then_some(true),
+            forwards: self.forwards().map(|f| f.to_string()).collect(),
         };
         p.save_file(path).map_err(|e| format!("{e:#}"))
+    }
+
+    fn forwards(&self) -> impl Iterator<Item = Forward> {
+        self.ports.forwards.list().into_iter().map(|e| e.forward)
     }
 
     /// The options as command line arguments, or what is wrong with them.
@@ -249,6 +270,9 @@ impl Launcher {
         if let Err(e) = self.history.save() {
             tracing::warn!(error = format!("{e:#}"), "Could not save the history");
         }
+        let (local, remote) = self
+            .forwards()
+            .partition(|f| f.direction == Direction::Local);
         Ok(Args {
             host: Some(host),
             user: self.user(),
@@ -268,11 +292,13 @@ impl Launcher {
             },
             fingerprint,
             codec: self.codec,
-            yuv444: false,
+            yuv444: self.yuv444,
             register_files: false,
             no_clipboard: !self.clipboard,
             app: if self.rdp { None } else { self.app() },
             monitors,
+            local,
+            remote,
         })
     }
 }
@@ -395,6 +421,7 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
             Tab::LocalResources,
             "Local resources",
         );
+        ui.selectable_value(&mut launcher.selected_tab, Tab::Ports, "Ports");
         ui.selectable_value(&mut launcher.selected_tab, Tab::Advanced, "Advanced");
     });
     ui.separator();
@@ -557,6 +584,14 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                         &mut launcher.software_decode,
                         "Decode on the CPU (H.264 only)",
                     );
+                    ui.add_enabled(
+                        !launcher.rdp && launcher.codec != CodecChoice::H264,
+                        egui::Checkbox::new(
+                            &mut launcher.yuv444,
+                            "Sharp coloured text (4:4:4, if the server allows it)",
+                        ),
+                    )
+                    .on_hover_text("For servers started with --yuv444. More work to decode.");
                     ui.label(
                         egui::RichText::new("RDP always uses H.264.")
                             .size(11.0)
@@ -575,6 +610,14 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                         "Share the clipboard (text, glidedesk protocol)",
                     );
                 });
+            }
+
+            Tab::Ports => {
+                if launcher.rdp {
+                    ui.label("Forwarding ports needs the glidedesk protocol (General).");
+                } else {
+                    launcher.ports.ui(ui);
+                }
             }
 
             Tab::Advanced => {
@@ -691,11 +734,48 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
 
 pub struct LauncherState {
     pub launcher: Launcher,
-    pub egui_state: egui_winit::State,
-    pub egui_renderer: egui_wgpu::Renderer,
+    gui: Gui,
 }
 
 impl LauncherState {
+    pub fn new(window: &Arc<Window>, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let launcher = Launcher::new(update::Checker::new({
+            let window = Arc::clone(window);
+            move || window.request_redraw()
+        }));
+        Self {
+            launcher,
+            gui: Gui::new(window, device, format),
+        }
+    }
+
+    pub fn on_event(&mut self, window: &Window, event: &winit::event::WindowEvent) -> bool {
+        self.gui.on_event(window, event)
+    }
+
+    pub fn draw(
+        &mut self,
+        window: &Window,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+    ) -> LauncherAction {
+        let mut action = LauncherAction::None;
+        let l = &mut self.launcher;
+        self.gui.draw(window, device, queue, view, |ui| {
+            action = render_ui(l, ui);
+        });
+        action
+    }
+}
+
+/// egui on a window of ours.
+pub struct Gui {
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+impl Gui {
     pub fn new(window: &Arc<Window>, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let egui_ctx = egui::Context::default();
         let viewport_id = egui_ctx.viewport_id();
@@ -709,13 +789,7 @@ impl LauncherState {
         );
         let egui_renderer =
             egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
-        let launcher = Launcher::new(update::Checker::new({
-            let window = Arc::clone(window);
-            move || window.request_redraw()
-        }));
-
         Self {
-            launcher,
             egui_state,
             egui_renderer,
         }
@@ -731,13 +805,11 @@ impl LauncherState {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &wgpu::TextureView,
-    ) -> LauncherAction {
+        mut content: impl FnMut(&mut egui::Ui),
+    ) {
         let input = self.egui_state.take_egui_input(window);
-        let mut action = LauncherAction::None;
-        let l = &mut self.launcher;
-
         let full_output = self.egui_state.egui_ctx().run_ui(input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| action = render_ui(l, ui));
+            egui::CentralPanel::default().show(ui, |ui| content(ui));
         });
 
         self.egui_state
@@ -791,7 +863,5 @@ impl LauncherState {
             self.egui_renderer.free_texture(id);
         }
         queue.submit([enc.finish()]);
-
-        action
     }
 }

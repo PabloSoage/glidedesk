@@ -10,6 +10,8 @@ pub mod fec;
 pub mod files;
 pub mod limit;
 pub mod link;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod vr;
 
 use serde::{Deserialize, Serialize};
@@ -27,17 +29,20 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 ///   says what the server set up, [`ServerMsg::MonitorSize`]; the video of the monitors
 ///   after the first comes in [`fec::VIDEO2`] packets and is acknowledged with
 ///   [`ClientMsg::MonitorVideo`].
+/// - 7: a second connection for forwarded ports and devices ([`ClientMsg::Attach`]).
 ///
 /// A client learns the server's version from the login itself: a server refuses versions it
 /// does not know, and the client then retries with the newest one the refusal names (so the
 /// version of an accepted `Hello` is one both speak).
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Oldest client version a server accepts (it then uses only what that version knows).
 pub const MIN_VERSION: u32 = 1;
 /// Default TCP and UDP port.
 pub const DEFAULT_PORT: u16 = 3391;
 /// Largest control message accepted (a cursor image or clipboard text fits easily).
 pub const MAX_MSG: usize = 8 << 20;
+/// Largest message accepted from someone who has not logged in.
+pub const MAX_LOGIN_MSG: usize = 16 << 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Codec {
@@ -166,6 +171,12 @@ pub enum ClientMsg {
     /// (Version 6.) Acknowledgement, keyframe request or invalidation for the video of a
     /// monitor other than 0 (see [`VideoMsg::for_monitor`]).
     MonitorVideo { monitor: u8, msg: VideoMsg },
+    /// (Version 7, instead of `Hello`, on a further TLS connection.) Carries the forwarded
+    /// ports and devices of the session whose [`ServerMsg::Welcome`] had this token. The
+    /// server answers with [`ServerMsg::Attached`] or [`ServerMsg::Denied`]; from then on
+    /// the connection speaks `glidedesk_tunnel::mux`, and it ends with the session. Only
+    /// over a post-quantum key exchange ([`tls::is_post_quantum`]).
+    Attach { token: [u8; 16] },
 }
 
 /// One copied file or folder ([`files`]).
@@ -262,6 +273,8 @@ pub enum ServerMsg {
         width: u16,
         height: u16,
     },
+    /// (Version 7.) The answer to [`ClientMsg::Attach`]: what this server forwards.
+    Attached { ports: bool, usb: bool },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -295,10 +308,18 @@ pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(
 pub async fn read_msg<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     r: &mut R,
 ) -> Result<T, Error> {
+    read_msg_max(r, MAX_MSG).await
+}
+
+/// Reads one length-prefixed message of at most `max` bytes.
+pub async fn read_msg_max<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+    max: usize,
+) -> Result<T, Error> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_MSG {
+    if len > max {
         return Err(Error::TooLarge(len));
     }
     let mut body = vec![0u8; len];
@@ -386,5 +407,12 @@ mod tests {
             postcard::to_stdvec(&ServerMsg::Layout(Vec::new())).unwrap()[0],
             12
         );
+        let attach = ClientMsg::Attach { token: [0; 16] };
+        assert_eq!(index(&attach), 16);
+        let attached = ServerMsg::Attached {
+            ports: true,
+            usb: false,
+        };
+        assert_eq!(postcard::to_stdvec(&attached).unwrap()[0], 14);
     }
 }

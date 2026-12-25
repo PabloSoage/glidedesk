@@ -30,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use glidedesk_proto::limit::{Gate, LOGIN_TIME, Pending};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
@@ -112,32 +113,36 @@ pub async fn run(front: Front) -> Result<()> {
         host_name: host_name(),
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let gate = Gate::new();
     loop {
         tokio::select! {
             r = http.accept() => {
-                let (tcp, peer) = r?;
+                let Some((tcp, peer, pending)) = accepted(r, &gate).await else { continue };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let local = tcp.local_addr().map(|a| a.ip()).unwrap_or(peer.ip());
-                    if let Err(e) = serve(tcp, peer, local, None, &state).await {
+                    if let Err(e) = serve(tcp, (peer, pending), local, None, &state).await {
                         debug!(%peer, error = format!("{e:#}"), "GameStream HTTP request failed");
                     }
                 });
             }
             r = https.accept() => {
-                let (tcp, peer) = r?;
+                let Some((tcp, peer, pending)) = accepted(r, &gate).await else { continue };
                 let (state, acceptor) = (Arc::clone(&state), acceptor.clone());
                 tokio::spawn(async move {
                     let local = tcp.local_addr().map(|a| a.ip()).unwrap_or(peer.ip());
                     let r = async {
-                        let tls = acceptor.accept(tcp).await.context("TLS handshake")?;
+                        let tls = tokio::time::timeout(LOGIN_TIME, acceptor.accept(tcp))
+                            .await
+                            .context("no TLS handshake in time")?
+                            .context("TLS handshake")?;
                         let cert = tls
                             .get_ref()
                             .1
                             .peer_certificates()
                             .and_then(|c| c.first())
                             .map(|c| c.to_vec());
-                        serve(tls, peer, local, Some(cert), &state).await
+                        serve(tls, (peer, pending), local, Some(cert), &state).await
                     }
                     .await;
                     if let Err(e) = r {
@@ -149,10 +154,26 @@ pub async fn run(front: Front) -> Result<()> {
     }
 }
 
+/// A new connection, unless it failed or its address has too many going.
+async fn accepted(
+    r: std::io::Result<(tokio::net::TcpStream, SocketAddr)>,
+    gate: &Arc<Gate>,
+) -> Option<(tokio::net::TcpStream, SocketAddr, Pending)> {
+    match r {
+        Ok((tcp, peer)) => gate.enter(peer.ip()).map(|p| (tcp, peer, p)),
+        Err(e) => {
+            debug!(%e, "Accepting a connection failed");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            None
+        }
+    }
+}
+
 /// One request. `tls` is `None` over HTTP, and the client's certificate (if any) over HTTPS.
 async fn serve<S>(
     mut s: S,
-    peer: SocketAddr,
+    // Counted until the answer is sent: pairing waits for the user's PIN.
+    (peer, _pending): (SocketAddr, Pending),
     local: IpAddr,
     tls: Option<Option<Vec<u8>>>,
     state: &State,
@@ -160,7 +181,9 @@ async fn serve<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let req = http::read_request(&mut s).await?;
+    let req = tokio::time::timeout(LOGIN_TIME, http::read_request(&mut s))
+        .await
+        .context("no request in time")??;
     debug!(%peer, method = req.method, path = req.path, https = tls.is_some(), "GameStream request");
     if req.path == "/glidedesk/pin" {
         let (status, text) = enter_pin(&req, peer, state);
@@ -407,7 +430,7 @@ fn enter_pin(req: &Request, peer: SocketAddr, state: &State) -> (&'static str, S
         return ("403 Forbidden", "only from this machine\n".into());
     }
     let limiter = &state.front.auth_limiter;
-    if let Some(wait) = limiter.check(peer.ip()) {
+    if let Err(wait) = limiter.attempt(peer.ip()) {
         return (
             "429 Too Many Requests",
             format!(
@@ -419,7 +442,6 @@ fn enter_pin(req: &Request, peer: SocketAddr, state: &State) -> (&'static str, S
     let form = http::parse_query(&String::from_utf8_lossy(&req.body));
     let password = form.get("password").map(String::as_str).unwrap_or_default();
     if !crate::auth::verify_credentials("", &state.front.password, "", password) {
-        limiter.record_failure(peer.ip());
         return ("403 Forbidden", "wrong password\n".into());
     }
     limiter.record_success(peer.ip());
@@ -513,7 +535,8 @@ fn host_name() -> String {
 }
 
 fn tls_config(id: &Identity) -> Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Moonlight's TLS may be older than ours: 1.2 too, and every cipher rustls has.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(AnyClientCert(Arc::clone(&provider)));
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

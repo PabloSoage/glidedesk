@@ -74,8 +74,12 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     var session by remember { mutableStateOf<NativeSession?>(null) }
                     var sessionHost by remember { mutableStateOf("") }
+                    var sessionKey by remember { mutableStateOf("") }
                     var scale by remember { mutableStateOf(2f) }
                     var message by remember { mutableStateOf("") }
+                    // Connects again with the server's fingerprint, once the user trusts it.
+                    var connect by remember { mutableStateOf<(() -> Unit)?>(null) }
+                    var untrusted by remember { mutableStateOf<Untrusted?>(null) }
                     // Debug builds only: `am start -e host H -e user U -e password P [-e scale S]`
                     // connects straight away (for automated tests on the emulator).
                     LaunchedEffect(Unit) {
@@ -90,37 +94,93 @@ class MainActivity : ComponentActivity() {
                                 extras.getString("port")?.toIntOrNull() ?: if (lowLatency) 3391 else 3389,
                                 extras.getString("user") ?: "", extras.getString("password") ?: "",
                                 (m.widthPixels / sc).toInt(), (m.heightPixels / sc).toInt(), lowLatency,
-                                refresh,
+                                refresh, fingerprint = extras.getString("fingerprint") ?: "",
+                                forwards = extras.getString("forwards") ?: "",
                             )
                         }
                     }
                     val s = session
                     if (s == null) {
-                        ConnectScreen(prefs, message) { host, port, user, password, sc, lowLatency, app ->
+                        ConnectScreen(prefs, message) { host, port, user, password, sc, lowLatency, app, forwards ->
                             scale = sc
                             sessionHost = host
                             val m = resources.displayMetrics
-                            session = NativeSession.connect(
-                                host, port, user, password,
-                                (m.widthPixels / sc).toInt(), (m.heightPixels / sc).toInt(), lowLatency,
-                                refresh, if (lowLatency) app else "",
-                            )
-                            message = if (session == null) "Could not start the session" else ""
+                            val go = {
+                                session = NativeSession.connect(
+                                    host, port, user, password,
+                                    (m.widthPixels / sc).toInt(), (m.heightPixels / sc).toInt(), lowLatency,
+                                    refresh, if (lowLatency) app else "",
+                                    prefs.getString("trusted:$host:$port", "") ?: "",
+                                    if (lowLatency) forwards else "",
+                                )
+                                message = if (session == null) "Could not start the session" else ""
+                            }
+                            sessionKey = "trusted:$host:$port"
+                            connect = go
+                            go()
+                        }
+                        untrusted?.let { u ->
+                            TrustDialog(u, onNo = { untrusted = null; message = "The server was not trusted" }) {
+                                prefs.edit().putString(u.key, u.fingerprint).apply()
+                                untrusted = null
+                                connect?.invoke()
+                            }
                         }
                     } else {
                         SessionScreen(s, scale, onApps = { apps ->
                             // Offered next time on the connection screen.
                             prefs.edit().putString("apps:$sessionHost", apps.joinToString("\n")).apply()
                         }) { reason ->
+                            val fingerprint = s.untrusted
                             s.close()
                             session = null
-                            message = reason
+                            if (fingerprint != null && sessionKey.isNotEmpty()) {
+                                untrusted = Untrusted(
+                                    sessionKey, sessionHost, fingerprint,
+                                    changed = !prefs.getString(sessionKey, "").isNullOrEmpty(),
+                                )
+                                message = ""
+                            } else {
+                                message = reason
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+/** A server that is not the one trusted before ([changed]) or that was never seen. */
+private data class Untrusted(val key: String, val host: String, val fingerprint: String, val changed: Boolean)
+
+@Composable
+private fun TrustDialog(server: Untrusted, onNo: () -> Unit, onYes: () -> Unit) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onNo,
+        title = { Text(if (server.changed) "This is not the same server" else "First connection to ${server.host}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (server.changed) {
+                    Text(
+                        "The certificate of ${server.host} is not the one you trusted. Someone may be in the " +
+                            "middle trying to read your password. Go on only if you know the server has a new one.",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Text("Certificate SHA-256:")
+                Text(
+                    server.fingerprint.chunked(4).joinToString(" "),
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                )
+                Text("Compare it with the one the server logs at start. Your password has not been sent.")
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onYes) { Text(if (server.changed) "Trust the new one" else "Trust") }
+        },
+        dismissButton = { TextButton(onClick = onNo) { Text("Cancel") } },
+    )
 }
 
 @OptIn(
@@ -131,7 +191,7 @@ class MainActivity : ComponentActivity() {
 private fun ConnectScreen(
     prefs: android.content.SharedPreferences,
     message: String,
-    onConnect: (String, Int, String, String, Float, Boolean, String) -> Unit,
+    onConnect: (String, Int, String, String, Float, Boolean, String, String) -> Unit,
 ) {
     var host by remember { mutableStateOf(prefs.getString("host", "") ?: "") }
     var port by remember { mutableStateOf(prefs.getInt("port", 3391).toString()) }
@@ -140,6 +200,7 @@ private fun ConnectScreen(
     var scale by remember { mutableStateOf(prefs.getFloat("scale", 2f).toString()) }
     var lowLatency by remember { mutableStateOf(prefs.getBoolean("native", true)) }
     var app by remember { mutableStateOf(prefs.getString("app", "") ?: "") }
+    var forwards by remember { mutableStateOf(prefs.getString("forwards", "") ?: "") }
     // The apps this host offered last time (low-latency mode).
     val knownApps = (prefs.getString("apps:${host.trim()}", "") ?: "").split('\n').filter { it.isNotBlank() }
     Column(
@@ -196,14 +257,25 @@ private fun ConnectScreen(
                     }
                 }
             }
+            OutlinedTextField(
+                forwards, { forwards = it }, Modifier.fillMaxWidth(), minLines = 1, maxLines = 6,
+                label = { Text("Forwarded ports, one per line") },
+                supportingText = {
+                    Text(
+                        "local:8080:localhost:80 brings the server's port 80 here as 8080; " +
+                            "remote:9000:localhost:22 takes this phone's port 22 there as 9000",
+                    )
+                },
+            )
         }
         Button(
             onClick = {
                 val p = port.toIntOrNull() ?: if (lowLatency) 3391 else 3389
                 val sc = scale.toFloatOrNull()?.coerceIn(1f, 4f) ?: 2f
                 prefs.edit().putString("host", host).putInt("port", p).putString("user", user)
-                    .putFloat("scale", sc).putBoolean("native", lowLatency).putString("app", app.trim()).apply()
-                onConnect(host.trim(), p, user.trim(), password, sc, lowLatency, app.trim())
+                    .putFloat("scale", sc).putBoolean("native", lowLatency).putString("app", app.trim())
+                    .putString("forwards", forwards.trim()).apply()
+                onConnect(host.trim(), p, user.trim(), password, sc, lowLatency, app.trim(), forwards.trim())
             },
             enabled = host.isNotBlank() && user.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),

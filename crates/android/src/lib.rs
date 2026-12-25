@@ -19,6 +19,8 @@ mod android {
 
     use glidedesk_client::gfx::{SharedSink, VideoCodec, VideoSink};
     use glidedesk_client::session::{ConnectOptions, Input, run};
+    use glidedesk_client::trust::Trust;
+    use glidedesk_tunnel::forward::Forwards;
     use jni::JNIEnv;
     use jni::objects::{JClass, JObject, JObjectArray, JString};
     use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
@@ -134,6 +136,8 @@ mod android {
         /// Copied in the session and not yet put on the phone's clipboard.
         clip_text: Option<String>,
         clip_files: Option<Vec<String>>,
+        /// The fingerprint of a server that is not the one trusted: ask the user.
+        untrusted: Option<String>,
         /// The apps the server can open (native protocol).
         apps: Vec<String>,
     }
@@ -196,8 +200,30 @@ mod android {
         native: jboolean,
         refresh: jint,
         app: JString,
+        fingerprint: JString,
+        forwards: JString,
     ) -> jlong {
         let app = Some(string(&mut env, &app)).filter(|a| !a.trim().is_empty());
+        let saved = glidedesk_client::trust::parse_fingerprint(&string(&mut env, &fingerprint)).ok();
+        let forwards = Forwards::of(
+            string(&mut env, &forwards)
+                .lines()
+                .filter_map(|l| l.parse().ok()),
+        );
+        let status: Arc<Mutex<Status>> = Arc::default();
+        // The app asks: a server that is not the one saved ends this attempt, and the user's
+        // yes starts another with its fingerprint.
+        let seen = Arc::clone(&status);
+        let trust = Trust {
+            pinned: None,
+            confirm: Some(Arc::new(move |fp| {
+                let ok = saved == Some(*fp);
+                if !ok {
+                    seen.lock().unwrap().untrusted = Some(glidedesk_client::trust::hex(fp));
+                }
+                ok
+            })),
+        };
         let opts = ConnectOptions {
             host: string(&mut env, &host),
             port: port as u16,
@@ -205,7 +231,7 @@ mod android {
             password: string(&mut env, &password),
             width: width.clamp(200, 8192) as u16 & !1,
             height: height.clamp(200, 8192) as u16 & !1,
-            trust: Default::default(),
+            trust,
         };
         let native = native != 0;
         let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
@@ -223,7 +249,6 @@ mod android {
             pts_us: 0,
             frames: 0,
         }));
-        let status: Arc<Mutex<Status>> = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
         let sink: SharedSink = Arc::new(Mutex::new(Sink {
             decoder: Arc::clone(&decoder),
@@ -242,9 +267,10 @@ mod android {
                     height: opts.height,
                     codecs: vec![VideoCodec::Hevc, VideoCodec::H264],
                     refresh: refresh.clamp(30, 240) as u32,
-                    trust: Default::default(),
+                    trust: opts.trust,
                     app,
                     monitors: Vec::new(),
+                    forwards,
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await
@@ -426,6 +452,21 @@ mod android {
             .and_then(|s| s.status.lock().unwrap().error.clone())
             .unwrap_or_default();
         env.new_string(msg)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// The fingerprint of a server that is not the one trusted, or null.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeUntrusted(
+        env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+    ) -> jstring {
+        let Some(fp) = session(h).and_then(|s| s.status.lock().unwrap().untrusted.clone()) else {
+            return std::ptr::null_mut();
+        };
+        env.new_string(fp)
             .map(|s| s.into_raw())
             .unwrap_or(std::ptr::null_mut())
     }

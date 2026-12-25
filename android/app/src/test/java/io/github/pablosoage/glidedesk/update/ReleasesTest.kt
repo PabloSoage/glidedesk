@@ -76,4 +76,21 @@ class ReleasesTest {
         val md = "## What changed\n\n| a | b |\n|---|---|\n**Bold** and `code` and [a link](https://x)\n<!-- hidden -->"
         assertEquals("What changed\n\n| a | b |\nBold and code and a link", Releases.plainNotes(md))
     }
+
+    @Test
+    fun downloadsStayOnGitHub() {
+        assertTrue(Releases.isTrusted("https://github.com/PabloSoage/glidedesk/releases/download/v1/a.apk"))
+        assertTrue(Releases.isTrusted("https://release-assets.githubusercontent.com/x?sig=1"))
+        listOf(
+            "http://github.com/a.apk", "https://github.com.example.org/a.apk", "https://github.com@example.org/a.apk",
+            "https://evilgithubusercontent.com/a", "https://github.com:8443/a", "file:///sdcard/a.apk", "",
+        ).forEach { assertFalse(it, Releases.isTrusted(it)) }
+    }
+
+    @Test
+    fun digests() {
+        val hex = "ab".repeat(32)
+        assertEquals(hex, Releases.sha256Of("sha256:" + hex.uppercase()))
+        listOf("", "null", "sha256:abcd", "sha512:$hex$hex").forEach { assertNull(it, Releases.sha256Of(it)) }
+    }
 }

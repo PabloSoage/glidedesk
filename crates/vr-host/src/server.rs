@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use glidedesk_proto::crypto::{Direction, ReplayWindow};
-use glidedesk_proto::limit::RateLimiter;
+use glidedesk_proto::limit::{Gate, Pending, RateLimiter};
 use glidedesk_proto::vr::{self, ClientMsg, Feedback, ServerMsg, Skeleton, Tracking, VideoFormat};
-use glidedesk_proto::{fec, read_msg, write_msg};
+use glidedesk_proto::{MAX_LOGIN_MSG, fec, read_msg, read_msg_max, write_msg};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
@@ -38,7 +38,7 @@ fn identity(dir: &Path) -> Result<Identity> {
         std::fs::create_dir_all(dir)?;
         let ck = rcgen::generate_simple_self_signed(vec!["glidedesk".into()])?;
         std::fs::write(&cert, ck.cert.pem())?;
-        std::fs::write(&key, ck.signing_key.serialize_pem())?;
+        glidedesk_proto::tls::write_private(&key, ck.signing_key.serialize_pem().as_bytes())?;
     }
     let certs = CertificateDer::pem_file_iter(&cert)?.collect::<Result<Vec<_>, _>>()?;
     Ok((certs, PrivateKeyDer::from_pem_file(&key)?))
@@ -56,13 +56,7 @@ pub fn fingerprint() -> Result<String> {
 
 fn tls(dir: &Path) -> Result<Arc<rustls::ServerConfig>> {
     let (certs, key) = identity(dir)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(Arc::new(
-        rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?,
-    ))
+    Ok(glidedesk_proto::tls::server_config(certs, key)?)
 }
 
 /// Opens the GPU and the ports and starts the threads. SteamVR's driver and glidedesk-vr's
@@ -152,13 +146,25 @@ async fn accept_loop(
     let tcp = TcpListener::from_std(tcp)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let shared = Arc::new((config, RateLimiter::new()));
+    let gate = Gate::new();
     loop {
-        let (stream, peer) = tcp.accept().await?;
+        let (stream, peer) = match tcp.accept().await {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(%e, "Accepting a connection failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(pending) = gate.enter(peer.ip()) else {
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let (hub, acceptor, shared) = (Arc::clone(hub), acceptor.clone(), Arc::clone(&shared));
         tokio::spawn(async move {
             if let Err(e) =
-                connection(&hub, stream, peer, &acceptor, &shared.0, &shared.1, audio).await
+                connection(&hub, stream, (peer, pending), &acceptor, &shared.0, &shared.1, audio)
+                    .await
             {
                 info!(%peer, reason = format!("{e:#}"), "Headset disconnected");
             }
@@ -169,7 +175,7 @@ async fn accept_loop(
 async fn connection(
     hub: &Arc<Hub>,
     stream: TcpStream,
-    peer: SocketAddr,
+    (peer, pending): (SocketAddr, Pending),
     acceptor: &tokio_rustls::TlsAcceptor,
     config: &Config,
     limiter: &RateLimiter,
@@ -177,7 +183,7 @@ async fn connection(
 ) -> Result<()> {
     let (stream, hello) = tokio::time::timeout(LOGIN_TIME, async {
         let mut s = acceptor.accept(stream).await.context("TLS handshake")?;
-        let m: ClientMsg = read_msg(&mut s).await?;
+        let m: ClientMsg = read_msg_max(&mut s, MAX_LOGIN_MSG).await?;
         anyhow::Ok((s, m))
     })
     .await
@@ -192,13 +198,12 @@ async fn connection(
     else {
         bail!("expected Hello");
     };
-    let deny = if let Some(wait) = limiter.check(peer.ip()) {
+    let deny = if let Err(wait) = limiter.attempt(peer.ip()) {
         Some(format!(
             "too many failed attempts; try again in {:.0}s",
             wait.as_secs_f64().max(1.0)
         ))
     } else if !config.check_password(&password) {
-        limiter.record_failure(peer.ip());
         Some("wrong password".to_owned())
     } else if version != vr::VERSION {
         Some(format!(
@@ -213,6 +218,7 @@ async fn connection(
         write_msg(&mut wr, &ServerMsg::Denied(reason.clone())).await?;
         bail!("denied: {reason}");
     }
+    drop(pending);
     let format = VideoFormat::new(&headset, &stream);
     let (key, token): ([u8; 32], [u8; 16]) = (glidedesk_proto::random(), glidedesk_proto::random());
     let (tx, mut rx) = mpsc::unbounded_channel();

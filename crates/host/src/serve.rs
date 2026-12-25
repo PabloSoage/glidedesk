@@ -66,6 +66,8 @@ pub struct ServeOptions {
     pub state_dir: PathBuf,
     /// GameStream (Moonlight) HTTP and HTTPS addresses; `None` turns it off.
     pub gamestream: Option<(SocketAddr, SocketAddr)>,
+    /// Ports native clients may forward.
+    pub forward: glidedesk_tunnel::forward::Policy,
     /// Serve a virtual monitor at the client's size (SudoVDA driver) instead of the physical
     /// ones.
     #[cfg(target_os = "windows")]
@@ -395,6 +397,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
                         clipboard: parts.text_clipboard.clone(),
                         auth_limiter: native_limiter,
                         apps: Arc::clone(&apps),
+                        forward: opts.forward,
                     })
                     .await
             }

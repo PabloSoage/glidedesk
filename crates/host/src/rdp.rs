@@ -22,7 +22,7 @@ use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 use ironrdp_server::{
     ConnectionHandler, ConnectionInfo, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
-    EgfxServerMessage, GfxDvcBridge, GfxServerFactory, GfxServerHandle, LargePointer,
+    EgfxServerMessage, GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, LargePointer,
     PostConnectionAction, RGBAPointer, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerEvent, ServerEventSender, ServerResult, TlsIdentityCtx,
 };
@@ -145,13 +145,13 @@ impl ServerEventSender for GfxFactory {
 }
 
 impl GfxServerFactory for GfxFactory {
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
+    fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(GfxHandler(Arc::clone(&self.0)))
     }
 
-    fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+    fn build_server_with_handle(&self, ctx: GfxContext) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         let server = Arc::new(Mutex::new(GraphicsPipelineServer::new(
-            self.build_gfx_handler(),
+            self.build_gfx_handler(ctx),
         )));
         *self.0.gfx.lock().unwrap() = Some(Arc::clone(&server));
         self.0.meter.lock().unwrap().clear();
@@ -577,12 +577,7 @@ pub fn ensure_identity(dir: &Path) -> Result<()> {
         let host = std::fs::read_to_string("/etc/hostname").unwrap_or_else(|_| "glidedesk".into());
         let ck = rcgen::generate_simple_self_signed(vec![host.trim().to_owned()])?;
         std::fs::write(&cert, ck.cert.pem())?;
-        std::fs::write(&key, ck.signing_key.serialize_pem())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-        }
+        glidedesk_proto::tls::write_private(&key, ck.signing_key.serialize_pem().as_bytes())?;
         info!(path = %cert.display(), "Created a self-signed certificate");
     }
     Ok(())
@@ -603,12 +598,9 @@ pub fn install_identity(dir: &Path, cert: &Path, key: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::copy(cert, dir.join("cert.pem")).context("copying the certificate")?;
     let key_dst = dir.join("key.pem");
-    std::fs::copy(key, &key_dst).context("copying the key")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_dst, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // Read first: `key` may be that very file.
+    let data = std::fs::read(key).with_context(|| format!("reading {}", key.display()))?;
+    glidedesk_proto::tls::write_private(&key_dst, &data).context("copying the key")?;
     info!(cert = %cert.display(), certificates = chain.len(), "Using the given TLS certificate");
     Ok(())
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/host", "crates/nvenc-sys", "crates/probe", "crates/client", "crates/android", "crates/proto", "crates/desktop", "crates/x11", "crates/vr-host", "crates/vr"]
+members = ["crates/host", "crates/nvenc-sys", "crates/probe", "crates/client", "crates/android", "crates/proto", "crates/tunnel", "crates/desktop", "crates/x11", "crates/vr-host", "crates/vr"]
 
 [workspace.package]
 version = "0.6.1"
@@ -12,7 +12,7 @@ repository = "https://github.com/PabloSoage/glidedesk"
 debug = "line-tables-only"
 
 # RSA key generation (GameStream identity) is very slow unoptimised.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
 opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3

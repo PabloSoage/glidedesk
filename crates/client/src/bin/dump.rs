@@ -10,6 +10,8 @@ use anyhow::Result;
 use clap::Parser;
 use glidedesk_client::gfx::{VideoCodec, VideoSink};
 use glidedesk_client::session::{ConnectOptions, Input, run};
+use glidedesk_client::trust::Trust;
+use glidedesk_tunnel::forward::{Forward, Forwards};
 
 #[derive(Parser)]
 struct Args {
@@ -51,6 +53,12 @@ struct Args {
     /// With --native --hevc: ask for HEVC 4:4:4.
     #[arg(long)]
     yuv444: bool,
+    /// With --native: as `ssh -L`.
+    #[arg(short = 'L', value_parser = Forward::local)]
+    local: Vec<Forward>,
+    /// With --native: as `ssh -R`.
+    #[arg(short = 'R', value_parser = Forward::remote)]
+    remote: Vec<Forward>,
 }
 
 /// The video of one monitor other than monitor 0.
@@ -160,9 +168,10 @@ async fn main() -> Result<()> {
                 vec![VideoCodec::H264]
             },
             refresh: 60,
-            trust: Default::default(),
+            trust: Trust::anyone(),
             app: a.app,
             monitors,
+            forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
         };
         tokio::spawn(async move {
             glidedesk_client::native::run(opts, shared, rx)
@@ -177,7 +186,7 @@ async fn main() -> Result<()> {
             password: a.password,
             width: a.width,
             height: a.height,
-            trust: Default::default(),
+            trust: Trust::anyone(),
         };
         tokio::spawn(run(opts, shared, rx))
     };

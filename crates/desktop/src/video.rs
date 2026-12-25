@@ -57,6 +57,8 @@ pub enum Event {
     ToggleFullscreen,
     #[cfg_attr(not(windows), allow(dead_code))]
     ShowLog,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ShowPorts,
 }
 
 pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;

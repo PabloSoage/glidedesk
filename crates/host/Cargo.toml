@@ -31,27 +31,28 @@ libloading = "0.9"
 nvenc-sys = { path = "../nvenc-sys" }
 async-trait = "0.1"
 rcgen = "0.14"
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e", features = ["egfx", "helper"] }
-ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df", features = ["egfx", "helper"] }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
 libc = "0.2"
-ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP", rev = "579979e" }
-glidedesk-proto = { path = "../proto", features = ["ring"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP", rev = "148a65df" }
+glidedesk-proto = { path = "../proto", features = ["ring", "tls"] }
+glidedesk-tunnel = { path = "../tunnel" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 socket2 = { version = "0.6", features = ["all"] }
 x11rb = { version = "0.14", default-features = false, features = ["damage", "xfixes", "xtest"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rayon = "1"
 ring = "0.17"
 subtle = "2.6"
 # GameStream (Moonlight): RSA identity, pairing crypto (AES-128-ECB, SHA-256) and client
 # certificates.
-rsa = { version = "0.9", features = ["getrandom"] }
+rsa = "0.10"
 aes = "0.8"
 sha2 = "0.10"
 x509-parser = "0.18"

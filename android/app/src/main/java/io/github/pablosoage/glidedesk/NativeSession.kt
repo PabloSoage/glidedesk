@@ -17,6 +17,9 @@ class NativeSession private constructor(private var handle: Long) {
 
     val error: String get() = nativeError(handle) ?: ""
 
+    /** The fingerprint of a server that is not the one trusted (the session has ended), or null. */
+    val untrusted: String? get() = if (handle == 0L) null else nativeUntrusted(handle)
+
     /** A short line about a poor link (low-latency mode), or null when it is good. */
     val warning: String? get() = if (handle == 0L) null else nativeWarning(handle)
 
@@ -60,18 +63,21 @@ class NativeSession private constructor(private var handle: Long) {
         /**
          * `lowLatency`: the native protocol (UDP video, HEVC) instead of RDP. `app`: open
          * this app of the server instead of the desktop (low-latency mode; empty for none).
+         * `fingerprint`: the server's certificate, as trusted before (empty: never); with any other the
+         * session ends and [untrusted] says which. `forwards`: ports to forward, one per line, as
+         * `local:8080:localhost:80` (the server's port 80 here as 8080) or `remote:…`.
          */
         fun connect(
             host: String, port: Int, user: String, password: String, width: Int, height: Int,
-            lowLatency: Boolean, refresh: Int, app: String = "",
+            lowLatency: Boolean, refresh: Int, app: String = "", fingerprint: String = "", forwards: String = "",
         ): NativeSession? {
-            val h = nativeConnect(host, port, user, password, width, height, lowLatency, refresh, app)
+            val h = nativeConnect(host, port, user, password, width, height, lowLatency, refresh, app, fingerprint, forwards)
             return if (h == 0L) null else NativeSession(h)
         }
 
         @JvmStatic private external fun nativeConnect(
             host: String, port: Int, user: String, password: String, width: Int, height: Int, native: Boolean,
-            refresh: Int, app: String,
+            refresh: Int, app: String, fingerprint: String, forwards: String,
         ): Long
         @JvmStatic private external fun nativeSetSurface(handle: Long, surface: Surface?)
         @JvmStatic private external fun nativeMouseMove(handle: Long, x: Int, y: Int)
@@ -82,6 +88,7 @@ class NativeSession private constructor(private var handle: Long) {
         @JvmStatic private external fun nativeResize(handle: Long, width: Int, height: Int)
         @JvmStatic private external fun nativeState(handle: Long): Int
         @JvmStatic private external fun nativeError(handle: Long): String?
+        @JvmStatic private external fun nativeUntrusted(handle: Long): String?
         @JvmStatic private external fun nativeWarning(handle: Long): String?
         @JvmStatic private external fun nativeTakeClipboard(handle: Long): String?
         @JvmStatic private external fun nativeTakeFiles(handle: Long): Array<String>?

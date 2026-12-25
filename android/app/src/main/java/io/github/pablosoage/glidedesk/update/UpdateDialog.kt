@@ -30,7 +30,7 @@ private sealed interface Download {
     class Ready(val file: File) : Download
     /** Downloaded, and more than one app can install it: the user picks. */
     class Choose(val file: File, val installers: List<AppUpdate.Installer>) : Download
-    data object Failed : Download
+    class Failed(val why: String) : Download
 }
 
 /** The release notes, then download and install the APK for this device, or open the release page. */
@@ -97,8 +97,8 @@ fun UpdateDialog(update: Releases.Update, onDismiss: () -> Unit) {
                             Text("Another installer…")
                         }
                     }
-                    Download.Failed -> Text(
-                        "The download failed.",
+                    is Download.Failed -> Text(
+                        s.why,
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 12.dp),
                     )
@@ -120,17 +120,18 @@ fun UpdateDialog(update: Releases.Update, onDismiss: () -> Unit) {
                         (state as? Download.Ready)?.let { install(it.file); return@Button }
                         state = Download.Running(-1f)
                         thread(name = "update-download", isDaemon = true) {
-                            val file = runCatching {
-                                AppUpdate.download(context, apk) { state = Download.Running(it) }
-                            }.getOrNull()
-                            if (file == null) state = Download.Failed else install(file)
+                            try {
+                                install(AppUpdate.download(context, apk) { state = Download.Running(it) })
+                            } catch (e: Exception) {
+                                state = Download.Failed(e.message ?: "The download failed.")
+                            }
                         }
                     },
                 ) {
                     Text(
                         when (state) {
                             is Download.Ready -> "Install"
-                            Download.Failed -> "Try again"
+                            is Download.Failed -> "Try again"
                             else -> "Download"
                         },
                     )

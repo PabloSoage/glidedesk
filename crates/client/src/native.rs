@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
+use glidedesk_proto::limit::LOGIN_TIME;
+use glidedesk_tunnel::forward::Forwards;
+use glidedesk_tunnel::mux::{Mux, Side};
 use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, VideoMsg, fec, files, link};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -62,6 +65,8 @@ pub struct NativeOptions {
     /// above, and the others ([`crate::gfx::VideoSink::reset_monitor`] and the rest). Empty
     /// or one: a single-monitor session.
     pub monitors: Vec<glidedesk_proto::Monitor>,
+    /// Ports to forward (servers from version 7); more can be added during the session.
+    pub forwards: Forwards,
 }
 
 /// Accepts the server's self-signed certificate if [`Trust`](crate::trust::Trust) does, and
@@ -92,16 +97,12 @@ impl rustls::client::danger::ServerCertVerifier for Pin {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        // TLS 1.3 only (`glidedesk_proto::tls`).
+        Err(rustls::Error::General("TLS 1.2 is not spoken".into()))
     }
 
     fn verify_tls13_signature(
@@ -341,7 +342,6 @@ fn newest_version(reason: &str) -> Option<u32> {
     reason.rsplit(' ').next()?.parse().ok()
 }
 
-/// One connection, speaking protocol `version`.
 /// A TLS connection to a glidedesk server, its address, and the fingerprint of its
 /// certificate (which `trust` accepted).
 pub async fn connect_tls(
@@ -354,14 +354,14 @@ pub async fn connect_tls(
         .with_context(|| format!("connecting to {host}:{port}"))?;
     tcp.set_nodelay(true)?;
     let server = tcp.peer_addr()?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = glidedesk_proto::tls::provider();
     let pin = Arc::new(Pin {
         trust: trust.clone(),
         seen: std::sync::Mutex::new(None),
         provider: Arc::clone(&provider),
     });
     let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(pin.clone())
         .with_no_client_auth();
@@ -374,6 +374,83 @@ pub async fn connect_tls(
     Ok((tls, server, fingerprint))
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Keeps the session's second connection, which carries the forwarded ports, for as long as
+/// there are any.
+async fn tunnel(
+    (host, port): (String, u16),
+    trust: crate::trust::Trust,
+    token: [u8; 16],
+    version: u32,
+    forwards: Forwards,
+) {
+    let mut wait = Duration::from_secs(1);
+    loop {
+        forwards.wanted().await;
+        if version < 7 {
+            forwards.fail_all("this server is too old to forward ports (it needs glidedesk 0.7)");
+            continue;
+        }
+        let up = Instant::now();
+        match attach(&host, port, &trust, token).await {
+            Ok(Ok((mux, incoming))) => {
+                info!("Tunnel open");
+                forwards.run(mux.clone(), incoming).await;
+                mux.close();
+                info!("Tunnel closed");
+            }
+            Ok(Err(refused)) => {
+                warn!(reason = refused, "The server refused the tunnel");
+                forwards.fail_all(&refused);
+                continue;
+            }
+            Err(e) => warn!(error = format!("{e:#}"), "No tunnel"),
+        }
+        wait = if up.elapsed() > Duration::from_secs(30) {
+            Duration::from_secs(1)
+        } else {
+            (wait * 2).min(Duration::from_secs(30))
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+type Tunnel = (Mux, mpsc::Receiver<glidedesk_tunnel::mux::Incoming>);
+
+/// Opens it; the inner error is a refusal, which trying again would not change.
+async fn attach(
+    host: &str,
+    port: u16,
+    trust: &crate::trust::Trust,
+    token: [u8; 16],
+) -> Result<std::result::Result<Tunnel, String>> {
+    let (mut tls, ..) = tokio::time::timeout(LOGIN_TIME, connect_tls(host, port, trust))
+        .await
+        .context("no answer")??;
+    if !glidedesk_proto::tls::is_post_quantum(tls.get_ref().1) {
+        return Ok(Err(
+            "the server did not agree on post-quantum encryption, which tunnels need".into(),
+        ));
+    }
+    glidedesk_proto::write_msg(&mut tls, &ClientMsg::Attach { token }).await?;
+    let answer = tokio::time::timeout(LOGIN_TIME, glidedesk_proto::read_msg(&mut tls))
+        .await
+        .context("no answer")??;
+    Ok(match answer {
+        ServerMsg::Attached { ports: true, .. } => Ok(Mux::start(tls, Side::Client)),
+        ServerMsg::Attached { .. } => Err("this server does not forward ports".into()),
+        ServerMsg::Denied(reason) => Err(reason),
+        other => bail!("unexpected answer {other:?}"),
+    })
+}
+
 async fn session(
     opts: &NativeOptions,
     sink: &SharedSink,
@@ -382,6 +459,7 @@ async fn session(
 ) -> Result<[u8; 32]> {
     let invalidation = version >= 2;
     let (tls, server, fingerprint) = connect_tls(&opts.host, opts.port, &opts.trust).await?;
+    let encryption = glidedesk_proto::tls::describe(tls.get_ref().1);
     let (mut rd, mut wr) = tokio::io::split(tls);
 
     glidedesk_proto::write_msg(
@@ -414,7 +492,18 @@ async fn session(
         ServerMsg::Denied(reason) => bail!("the server refused the login: {reason}"),
         other => bail!("unexpected first message {other:?}"),
     };
-    info!(?codec, width, height, version, "Logged in");
+    info!(?codec, width, height, version, encryption, "Logged in");
+    let _tunnel = AbortOnDrop(tokio::spawn(tunnel(
+        (opts.host.clone(), opts.port),
+        // The server just accepted, whatever was trusted before.
+        crate::trust::Trust {
+            pinned: Some(fingerprint),
+            ..opts.trust.clone()
+        },
+        token,
+        version,
+        opts.forwards.clone(),
+    )));
     sink.lock()
         .unwrap()
         .reset(u32::from(width), u32::from(height), codec);
@@ -693,7 +782,7 @@ async fn session(
                 Ok(ServerMsg::AppStarted(name)) => info!(name, "App open"),
                 Ok(ServerMsg::Files { id, entries }) => {
                     download = None;
-                    let bytes: u64 = entries.iter().map(|e| e.size).sum();
+                    let bytes = files::total(&entries);
                     if bytes > FILES_LIMIT {
                         warn!(bytes, "The server's copied files are too large to fetch");
                         continue;

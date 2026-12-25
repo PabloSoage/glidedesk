@@ -24,8 +24,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use glidedesk_proto::crypto::{Direction, PacketKey};
-use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, fec, link};
+use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
+use glidedesk_proto::limit::{Gate, LOGIN_TIME, Pending, RateLimiter};
+use glidedesk_proto::{ClientMsg, Codec, InputEvent, MAX_LOGIN_MSG, ServerMsg, fec, link};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -156,6 +157,7 @@ const RATE_PERIOD: Duration = Duration::from_secs(1);
 /// The current client, as the encoder thread and the UDP thread see it.
 struct Link {
     key: PacketKey,
+    replay: ReplayWindow,
     token: [u8; 16],
     /// Where its UDP hello came from; no video before it.
     peer: Option<SocketAddr>,
@@ -205,7 +207,9 @@ struct Shared {
     ready: Condvar,
     status: Mutex<String>,
     stop: AtomicBool,
-    limiter: auth::Limiter,
+    limiter: RateLimiter,
+    /// Connections that have not logged in.
+    gate: Arc<Gate>,
 }
 
 const WAITING: &str = "Waiting for a client";
@@ -387,25 +391,42 @@ pub struct Server {
     udp_thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// TCP and UDP `port` on every address: IPv6 and IPv4, or IPv4 alone where there is no IPv6.
+fn listen(port: u16) -> Result<(std::net::TcpListener, UdpSocket, SocketAddr)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let bind = |bind: SocketAddr| {
+        let open = |ty, protocol| -> std::io::Result<Socket> {
+            let s = Socket::new(Domain::for_address(bind), ty, Some(protocol))?;
+            if bind.is_ipv6() {
+                s.set_only_v6(false)?;
+            }
+            if ty == Type::STREAM {
+                // As std's listener: a restarted server can take its port back at once.
+                #[cfg(unix)]
+                s.set_reuse_address(true)?;
+            }
+            s.bind(&bind.into())?;
+            Ok(s)
+        };
+        let tcp = open(Type::STREAM, Protocol::TCP).with_context(|| format!("TCP port {bind}"))?;
+        tcp.listen(128)?;
+        tcp.set_nonblocking(true)?;
+        let udp = open(Type::DGRAM, Protocol::UDP).with_context(|| format!("UDP port {bind}"))?;
+        // A keyframe leaves as a burst of hundreds of packets.
+        let _ = udp.set_send_buffer_size(4 << 20);
+        Ok((tcp.into(), udp.into(), bind))
+    };
+    bind((std::net::Ipv6Addr::UNSPECIFIED, port).into()).or_else(|e: anyhow::Error| {
+        debug!("No IPv6: {e:#}");
+        bind((std::net::Ipv4Addr::UNSPECIFIED, port).into())
+    })
+}
+
 impl Server {
     /// Binds TCP and UDP `config.port` and starts listening.
     pub fn start(config: Config) -> Result<Self> {
         let (tls, fingerprint) = auth::identity(&config.state_dir)?;
-        let bind = SocketAddr::from(([0, 0, 0, 0], config.port));
-        let tcp = std::net::TcpListener::bind(bind).with_context(|| format!("TCP port {bind}"))?;
-        tcp.set_nonblocking(true)?;
-        let udp = {
-            let s = socket2::Socket::new(
-                socket2::Domain::IPV4,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )?;
-            // A keyframe leaves as a burst of hundreds of packets.
-            let _ = s.set_send_buffer_size(4 << 20);
-            s.bind(&bind.into())
-                .with_context(|| format!("UDP port {bind}"))?;
-            UdpSocket::from(s)
-        };
+        let (tcp, udp, bind) = listen(config.port)?;
         // The UDP thread looks at the stop flag between reads.
         udp.set_read_timeout(Some(Duration::from_millis(250)))?;
         let now = Instant::now();
@@ -429,7 +450,8 @@ impl Server {
             ready: Condvar::new(),
             status: Mutex::new(WAITING.to_owned()),
             stop: AtomicBool::new(false),
-            limiter: auth::Limiter::default(),
+            limiter: RateLimiter::new(),
+            gate: Gate::new(),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -581,9 +603,13 @@ fn udp_loop(shared: &Shared) {
         };
         let mut guard = shared.link.lock().unwrap();
         let Some(link) = guard.as_mut() else { continue };
-        let Some((_, plain)) = link.key.open(Direction::ToServer, &buf[..n]) else {
+        let Some((seq, plain)) = link.key.open(Direction::ToServer, &buf[..n]) else {
             continue;
         };
+        // A packet seen before is someone sending a copy of it from elsewhere.
+        if !link.replay.accept(seq) {
+            continue;
+        }
         if fec::parse_hello(&plain) == Some(link.token) && link.peer != Some(from) {
             info!(%from, "Native client media path open");
             let first = link.peer.is_none();
@@ -654,13 +680,27 @@ async fn accept_loop(
                 continue;
             }
         };
+        // An IPv4 client of the dual-stack socket is its IPv4 address.
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        let Some(pending) = shared.gate.enter(peer.ip()) else {
+            debug!(%peer, "Too many connections that have not logged in");
+            continue;
+        };
         let _ = tcp.set_nodelay(true);
         let (acceptor, shared) = (acceptor.clone(), Arc::clone(&shared));
         tokio::spawn(async move {
             info!(%peer, "Native client connecting");
             let r = async {
-                let tls = acceptor.accept(tcp).await.context("TLS handshake")?;
-                connection(tls, peer, &shared).await
+                let (rd, wr, hello) = tokio::time::timeout(LOGIN_TIME, async {
+                    let tls = acceptor.accept(tcp).await.context("TLS handshake")?;
+                    info!(%peer, encryption = glidedesk_proto::tls::describe(tls.get_ref().1));
+                    let (mut rd, wr) = tokio::io::split(tls);
+                    let hello = glidedesk_proto::read_msg_max(&mut rd, MAX_LOGIN_MSG).await?;
+                    Ok::<_, anyhow::Error>((rd, wr, hello))
+                })
+                .await
+                .context("no login in time")??;
+                connection(rd, wr, hello, pending, peer, &shared).await
             }
             .await;
             match r {
@@ -678,12 +718,24 @@ async fn accept_loop(
     }
 }
 
-async fn connection<S>(stream: S, peer: SocketAddr, shared: &Arc<Shared>) -> Result<()>
+async fn connection<R, W>(
+    mut rd: R,
+    mut wr: W,
+    hello: ClientMsg,
+    pending: Pending,
+    peer: SocketAddr,
+    shared: &Arc<Shared>,
+) -> Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut rd, mut wr) = tokio::io::split(stream);
-    let hello: ClientMsg = glidedesk_proto::read_msg(&mut rd).await?;
+    // The phone forwards no ports.
+    if let ClientMsg::Attach { .. } = hello {
+        let reason = "this server has no tunnel".to_owned();
+        glidedesk_proto::write_msg(&mut wr, &ServerMsg::Denied(reason)).await?;
+        return Ok(());
+    }
     let ClientMsg::Hello {
         version,
         user,
@@ -698,7 +750,7 @@ where
     };
     let ip = peer.ip();
     let now = Instant::now();
-    let deny = if let Some(wait) = shared.limiter.check(ip, now) {
+    let deny = if let Err(wait) = shared.limiter.attempt(ip) {
         Some(format!(
             "too many failed attempts; try again in {:.0}s",
             wait.as_secs_f64().max(1.0)
@@ -710,11 +762,10 @@ where
             glidedesk_proto::VERSION
         ))
     } else if !auth::credentials_match(&shared.user, &shared.password, &user, &password) {
-        shared.limiter.failure(ip, now);
         warn!(%peer, "Authentication failed");
         Some("wrong user name or password".to_owned())
     } else {
-        shared.limiter.success(ip);
+        shared.limiter.record_success(ip);
         codecs
             .iter()
             .all(|c| *c == Codec::Hevc && !shared.hevc)
@@ -724,6 +775,7 @@ where
         glidedesk_proto::write_msg(&mut wr, &ServerMsg::Denied(reason.clone())).await?;
         bail!("denied: {reason}");
     }
+    drop(pending);
     let codec = codecs
         .iter()
         .copied()
@@ -744,6 +796,7 @@ where
     // This client replaces any previous one, which is told why.
     let previous = shared.link.lock().unwrap().replace(Link {
         key: PacketKey::new(&key),
+        replay: ReplayWindow::default(),
         token,
         peer: None,
         control: ctl_tx.clone(),
@@ -845,7 +898,7 @@ where
                 }));
             }
             ClientMsg::Clipboard(_) | ClientMsg::Files { .. } | ClientMsg::FileData(_) => {}
-            ClientMsg::Hello { .. } => warn!("Second Hello ignored"),
+            ClientMsg::Hello { .. } | ClientMsg::Attach { .. } => warn!("Second login ignored"),
             // One screen: a client that asks for several monitors (version 6) gets it alone.
             ClientMsg::Monitors(_) => {
                 let told = shared.link.lock().unwrap().as_ref().map(|l| l.told);

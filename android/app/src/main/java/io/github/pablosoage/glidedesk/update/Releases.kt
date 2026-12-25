@@ -17,7 +17,23 @@ object Releases {
     const val LIST_API = "https://api.github.com/repos/$OWNER/$REPO/releases?per_page=30"
     const val LATEST_API = "https://api.github.com/repos/$OWNER/$REPO/releases/latest"
 
-    class Asset(val name: String, val url: String, val size: Long)
+    /** [sha256]: as GitHub computed it when the file was uploaded, in lower-case hex; null if it does not say. */
+    class Asset(val name: String, val url: String, val size: Long, val sha256: String? = null)
+
+    /** The hex of GitHub's "sha256:…" digest, or null for anything else. */
+    fun sha256Of(digest: String): String? =
+        digest.lowercase().removePrefix("sha256:").takeIf { Regex("[0-9a-f]{64}").matches(it) }
+
+    /**
+     * Where a download may come from, and each redirect lead: GitHub, over HTTPS. The
+     * release's own answer names the first URL, so a wrong one must not take us elsewhere.
+     */
+    fun isTrusted(url: String): Boolean = runCatching {
+        val u = java.net.URI(url)
+        val host = u.host?.lowercase() ?: return false
+        u.scheme.equals("https", ignoreCase = true) && u.userInfo == null && (u.port == -1 || u.port == 443) &&
+            (host == "github.com" || host == "api.github.com" || host.endsWith(".githubusercontent.com"))
+    }.getOrDefault(false)
 
     class Release(
         val tag: String,

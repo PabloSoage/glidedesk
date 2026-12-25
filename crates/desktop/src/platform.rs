@@ -162,6 +162,7 @@ mod win {
     // System menu command ids: below 0xF000, low four bits clear (Windows uses them).
     const ID_FULLSCREEN: usize = 0x1000;
     const ID_LOG: usize = 0x1010;
+    const ID_PORTS: usize = 0x1020;
 
     static PROXY: OnceLock<EventLoopProxy<Event>> = OnceLock::new();
 
@@ -397,6 +398,7 @@ mod win {
         let _ = PROXY.set(proxy);
         let full = wide(OsStr::new("Full screen"));
         let log = wide(OsStr::new("Show log"));
+        let ports = wide(OsStr::new("Forwarded ports…\tCtrl+Alt+P"));
         // SAFETY: `hwnd` is the live window; the menu copies the strings.
         unsafe {
             let menu = GetSystemMenu(hwnd, 0);
@@ -405,6 +407,7 @@ mod win {
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, ID_FULLSCREEN, full.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_PORTS, ports.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_LOG, log.as_ptr());
             SetWindowSubclass(hwnd, Some(subclass), 1, 0);
         }
@@ -422,6 +425,7 @@ mod win {
             let event = match wparam & 0xFFF0 {
                 ID_FULLSCREEN => Some(Event::ToggleFullscreen),
                 ID_LOG => Some(Event::ShowLog),
+                ID_PORTS => Some(Event::ShowPorts),
                 _ => None,
             };
             if let Some(e) = event {

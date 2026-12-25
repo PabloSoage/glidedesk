@@ -16,9 +16,12 @@ reed-solomon-simd = "3"
 getrandom = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }
+# `--features tls`: the TLS settings both ends share (tls.rs).
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }
 
 [features]
 ring = ["dep:ring"]
+tls = ["dep:rustls"]

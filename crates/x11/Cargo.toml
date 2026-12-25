@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 glidedesk-client = { path = "../client" }
+glidedesk-tunnel = { path = "../tunnel" }
 glidedesk-proto = { path = "../proto", features = ["ring"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }

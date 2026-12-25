@@ -24,11 +24,13 @@ mod imp {
             Self(ChaCha20Poly1305::new(Key::from_slice(key)))
         }
 
-        /// Ciphertext and tag.
-        pub fn seal(&self, nonce: [u8; 12], plaintext: &[u8]) -> Vec<u8> {
-            self.0
+        /// Appends the ciphertext and the tag to `out`.
+        pub fn seal(&self, nonce: [u8; 12], plaintext: &[u8], out: &mut Vec<u8>) {
+            let sealed = self
+                .0
                 .encrypt(&Nonce::from(nonce), plaintext)
-                .expect("ChaCha20-Poly1305 encryption does not fail")
+                .expect("ChaCha20-Poly1305 encryption does not fail");
+            out.extend_from_slice(&sealed);
         }
 
         pub fn open(&self, nonce: [u8; 12], sealed: &[u8]) -> Option<Vec<u8>> {
@@ -52,14 +54,19 @@ mod imp {
             ))
         }
 
-        /// Ciphertext and tag.
-        pub fn seal(&self, nonce: [u8; 12], plaintext: &[u8]) -> Vec<u8> {
-            let mut buf = Vec::with_capacity(plaintext.len() + 16);
-            buf.extend_from_slice(plaintext);
-            self.0
-                .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut buf)
+        /// Appends the ciphertext and the tag to `out`.
+        pub fn seal(&self, nonce: [u8; 12], plaintext: &[u8], out: &mut Vec<u8>) {
+            let start = out.len();
+            out.extend_from_slice(plaintext);
+            let tag = self
+                .0
+                .seal_in_place_separate_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::empty(),
+                    &mut out[start..],
+                )
                 .expect("ChaCha20-Poly1305 encryption does not fail");
-            buf
+            out.extend_from_slice(tag.as_ref());
         }
 
         pub fn open(&self, nonce: [u8; 12], sealed: &[u8]) -> Option<Vec<u8>> {
@@ -117,10 +124,9 @@ impl PacketKey {
     /// Seals packet number `seq` (below 2^63) going in `dir`.
     pub fn seal(&self, dir: Direction, seq: u64, plaintext: &[u8]) -> Vec<u8> {
         let s = (seq & !DIR_BIT) | dir.bit();
-        let ct = self.cipher.seal(nonce(s), plaintext);
-        let mut out = Vec::with_capacity(8 + ct.len());
+        let mut out = Vec::with_capacity(OVERHEAD + plaintext.len());
         out.extend_from_slice(&s.to_le_bytes());
-        out.extend_from_slice(&ct);
+        self.cipher.seal(nonce(s), plaintext, &mut out);
         out
     }
 

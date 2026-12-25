@@ -37,7 +37,7 @@ impl Identity {
         if !key_path.exists() || !cert_path.exists() {
             info!("Creating the GameStream identity (RSA-2048)");
             let (key_pem, cert_pem) = generate()?;
-            write_private(&key_path, key_pem.as_bytes())?;
+            glidedesk_proto::tls::write_private(&key_path, key_pem.as_bytes())?;
             std::fs::write(&cert_path, cert_pem)?;
         }
         if !id_path.exists() {
@@ -78,7 +78,7 @@ impl Identity {
 /// A fresh RSA-2048 key (PKCS#8 PEM) and a self-signed certificate for it (PEM).
 fn generate() -> Result<(String, String)> {
     use rsa::pkcs8::{EncodePrivateKey, LineEnding};
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)?;
+    let key = rsa::PrivateKey::new(&mut OsRandom, 2048)?;
     let key_pem = key.to_pkcs8_pem(LineEnding::LF)?.to_string();
     let pair = rcgen::KeyPair::from_pem_and_sign_algo(&key_pem, &rcgen::PKCS_RSA_SHA256)?;
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
@@ -94,25 +94,29 @@ fn generate() -> Result<(String, String)> {
     Ok((key_pem, cert.pem()))
 }
 
-#[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?
-        .write_all(data)?;
-    Ok(())
+/// The system's random source, for the RSA crate.
+struct OsRandom;
+
+impl rsa::rand_core::TryRng for OsRandom {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes(glidedesk_proto::random()))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes(glidedesk_proto::random()))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        for part in dst.chunks_mut(32) {
+            part.copy_from_slice(&glidedesk_proto::random::<32>()[..part.len()]);
+        }
+        Ok(())
+    }
 }
 
-#[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    std::fs::write(path, data)?;
-    Ok(())
-}
+impl rsa::rand_core::TryCryptoRng for OsRandom {}
 
 /// The DER inside the first PEM block with this label.
 pub fn pem_body(pem: &str, label: &str) -> Result<Vec<u8>> {

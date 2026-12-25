@@ -96,6 +96,8 @@ rustTargets.forEach { target ->
         inputs.dir("../../crates/client/src")
         inputs.dir("../../crates/android/src")
         inputs.dir("../../crates/proto/src")
+        inputs.dir("../../crates/tunnel/src")
+        inputs.file("../../Cargo.lock")
         outputs.dir("src/main/jniLibs/$target")
         commandLine(
             cargoCommand, "ndk", "-t", target, "-o", "android/app/src/main/jniLibs",

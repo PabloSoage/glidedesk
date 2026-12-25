@@ -13,14 +13,14 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1"
-glidedesk-proto = { path = "../proto", features = ["ring"] }
+glidedesk-proto = { path = "../proto", features = ["ring", "tls"] }
 nvenc-sys = { path = "../nvenc-sys" }
 libloading = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = "0.14"
 ring = "0.17"
 socket2 = { version = "0.6", features = ["all"] }

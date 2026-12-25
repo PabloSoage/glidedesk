@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 glidedesk-client = { path = "../client" }
+glidedesk-tunnel = { path = "../tunnel" }
 glidedesk-proto = { path = "../proto", features = ["ring"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -27,7 +28,6 @@ cpal = "0.18"
 arboard = { version = "3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-hex = "0.4"
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-winit = { version = "0.37", default-features = false }
 egui-wgpu = { version = "0.37", default-features = false }

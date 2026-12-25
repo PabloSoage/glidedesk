@@ -22,6 +22,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write as _;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,13 +39,15 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, DuplicateTokenEx, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, SE_INC_BASE_PRIORITY_NAME, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES,
-    SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS,
+    SecurityImpersonation, SetFileSecurityW, SetTokenInformation, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS,
     TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrimary, TokenSessionId,
 };
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+    CREATE_NEW, CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_WRITE,
     FILE_SHARE_READ,
 };
 use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
@@ -86,6 +89,8 @@ const DESCRIPTION: &str = "Remote desktop server: serves the console session, in
 
 /// Only SYSTEM and administrators; nothing inherited from the folder.
 const PRIVATE: PCWSTR = w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+/// The same for the folder and whatever is made in it, owned by the administrators.
+const PRIVATE_DIR: PCWSTR = w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
 
 /// A helper that ran this long had started fine; one that exits sooner is restarted later
 /// each time, up to the last.
@@ -147,12 +152,12 @@ fn args_file(args: &[String]) -> Result<String> {
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
-    fn private() -> Result<Self> {
+    fn new(sddl: PCWSTR) -> Result<Self> {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: a constant SDDL string; `sd` receives a LocalAlloc'd descriptor.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PRIVATE,
+                sddl,
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
@@ -172,6 +177,32 @@ impl Drop for Descriptor {
     }
 }
 
+/// Creates the service's folder, or takes over the one there: any user may create folders in
+/// ProgramData, and whoever owns this one could put other arguments in place of the service's,
+/// which runs as SYSTEM.
+fn private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    // Not a link or a junction to somewhere else.
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        bail!("{} is not a folder", dir.display());
+    }
+    let sd = Descriptor::new(PRIVATE_DIR)?;
+    let name = wide_path(dir);
+    // SAFETY: `name` is NUL-terminated and the descriptor outlives the call.
+    unsafe {
+        SetFileSecurityW(
+            PCWSTR(name.as_ptr()),
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd.0,
+        )
+    }
+    .ok()
+    .with_context(|| format!("making {} private", dir.display()))
+}
+
 /// Creates `path` anew, readable only by SYSTEM and administrators (an existing file would
 /// keep its own permissions, so it is removed first). `inherit`: child processes get the
 /// handle.
@@ -181,7 +212,7 @@ fn create_private(path: &Path, access: u32, inherit: bool) -> Result<File> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("replacing {}", path.display())),
     }
-    let sd = Descriptor::private()?;
+    let sd = Descriptor::new(PRIVATE)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0.0,
@@ -224,8 +255,7 @@ fn open_service(scm: &Owned<SC_HANDLE>) -> windows::core::Result<Owned<SC_HANDLE
 /// Registers the service (or updates it), saves the arguments and starts it.
 pub fn install(args: &[String]) -> Result<()> {
     let text = args_file(args)?;
-    let dir = data_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    private_dir(&data_dir())?;
     let path = args_path();
     create_private(&path, FILE_GENERIC_WRITE.0, false)?
         .write_all(text.as_bytes())
@@ -506,7 +536,8 @@ fn serve() -> Result<()> {
 /// `host.old.log`. This process's standard output and error go there too.
 fn open_log() -> Result<File> {
     let dir = data_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Again on each start: an installation from before 0.7 left it open to every user.
+    private_dir(&dir)?;
     let path = dir.join("host.log");
     let _ = std::fs::rename(&path, dir.join("host.old.log"));
     // Appends only: the writes of both processes go to the end.

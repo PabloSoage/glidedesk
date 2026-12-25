@@ -20,10 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use glidedesk_proto::crypto::{Direction, PacketKey};
+use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
+use glidedesk_proto::limit::{Gate, LOGIN_TIME, Pending};
 use glidedesk_proto::{
     ClientMsg, Codec as WireCodec, Cursor, InputEvent, ServerMsg, VideoMsg, fec, files, link,
 };
+use glidedesk_tunnel::forward::{self, Policy};
+use glidedesk_tunnel::mux::{Mux, Side};
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -58,6 +61,11 @@ struct Link {
     video: HashMap<u8, Sent>,
     /// The client asked for HEVC 4:4:4 (version 5) and the session is HEVC.
     yuv444: bool,
+    /// Its UDP packets already seen: a recorded one sent again from elsewhere must not
+    /// take the video there.
+    replay: ReplayWindow,
+    /// Dropped with the link, which ends the client's tunnels.
+    alive: watch::Sender<()>,
 }
 
 /// What the current client was sent of one monitor's video.
@@ -385,6 +393,8 @@ pub struct Front {
     pub auth_limiter: Arc<crate::auth::RateLimiter>,
     /// Apps clients can open (protocol version 3).
     pub apps: Arc<crate::apps::Runner>,
+    /// What clients may forward (protocol version 7).
+    pub forward: Policy,
 }
 
 /// How native clients reach the host.
@@ -474,10 +484,7 @@ pub(crate) fn tls_config(dir: &Path) -> Result<Arc<rustls::ServerConfig>> {
         .context("reading cert.pem")?
         .collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file(dir.join("key.pem")).context("reading key.pem")?;
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    Ok(Arc::new(config))
+    Ok(glidedesk_proto::tls::server_config(certs, key)?)
 }
 
 impl Server {
@@ -508,8 +515,22 @@ impl Server {
         crate::rdp::ensure_identity(&front.state_dir)?;
         let acceptor = tokio_rustls::TlsAcceptor::from(tls_config(&front.state_dir)?);
         info!(bind = %front.bind, "Listening for native clients");
+        let gate = Gate::new();
         loop {
-            let (tcp, peer) = tcp.accept().await?;
+            let (tcp, peer) = match tcp.accept().await {
+                Ok(c) => c,
+                // The client gave up already, or there are no file descriptors left for a
+                // moment: neither is a reason to stop serving.
+                Err(e) => {
+                    warn!(%e, "Accepting a connection failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Some(pending) = gate.enter(peer.ip()) else {
+                debug!(%peer, "Too many connections without a login");
+                continue;
+            };
             let _ = tcp.set_nodelay(true);
             let (acceptor, shared, front) = (
                 acceptor.clone(),
@@ -519,8 +540,20 @@ impl Server {
             tokio::spawn(async move {
                 info!(%peer, "Native client connecting");
                 let r = async {
-                    let tls = acceptor.accept(tcp).await.context("TLS handshake")?;
-                    connection(tls, peer, &shared, &front, false).await
+                    let (tls, first) = tokio::time::timeout(LOGIN_TIME, async {
+                        let mut tls = acceptor.accept(tcp).await.context("TLS handshake")?;
+                        let first = read_first(&mut tls).await?;
+                        anyhow::Ok((tls, first))
+                    })
+                    .await
+                    .context("no login in time")??;
+                    let conn = tls.get_ref().1;
+                    debug!(%peer, tls = glidedesk_proto::tls::describe(conn), "Encryption");
+                    let via = Via::Tls {
+                        post_quantum: glidedesk_proto::tls::is_post_quantum(conn),
+                        pending,
+                    };
+                    connection(tls, first, peer, &shared, &front, via).await
                 }
                 .await;
                 info!(%peer, error = ?r.err().map(|e| format!("{e:#}")), "Native client disconnected");
@@ -547,7 +580,11 @@ async fn run_handover(path: &Path, shared: Arc<Shared>, front: Arc<Front>) -> Re
                 }
             };
             info!(%peer, "Native client handed over by the daemon");
-            let r = connection(stream, peer, &shared, &front, true).await;
+            let r = async {
+                let first = read_first(&mut stream).await?;
+                connection(stream, first, peer, &shared, &front, Via::Daemon).await
+            }
+            .await;
             info!(%peer, error = ?r.err().map(|e| format!("{e:#}")), "Native client disconnected");
         });
     }
@@ -562,9 +599,12 @@ fn udp_loop(shared: &Shared) {
         };
         let mut guard = shared.link.lock().unwrap();
         let Some(link) = guard.as_mut() else { continue };
-        let Some((_, plain)) = link.key.open(Direction::ToServer, &buf[..n]) else {
+        let Some((seq, plain)) = link.key.open(Direction::ToServer, &buf[..n]) else {
             continue;
         };
+        if !link.replay.accept(seq) {
+            continue;
+        }
         if fec::parse_hello(&plain) == Some(link.token) && link.peer != Some(from) {
             info!(%from, "Native client media path open");
             let first = link.peer.is_none();
@@ -602,7 +642,7 @@ fn cursor_msg(ev: &CursorEvent) -> ServerMsg {
         CursorEvent::Hidden => ServerMsg::Cursor(Cursor::Hidden),
         CursorEvent::Shape(s) => {
             // BGRA bottom-up (the RDP layout) to RGBA top-down.
-            let row = s.width as usize * 4;
+            let row = (s.width as usize * 4).max(4);
             let mut rgba = Vec::with_capacity(s.bgra_bottom_up.len());
             for line in s.bgra_bottom_up.chunks(row).rev() {
                 for p in line.chunks(4) {
@@ -620,20 +660,96 @@ fn cursor_msg(ev: &CursorEvent) -> ServerMsg {
     }
 }
 
-/// One client. `logged_in`: the system daemon already checked its password (a handed-over
-/// client), so it is not checked again.
-async fn connection<S>(
-    stream: S,
+/// How a connection got here.
+enum Via {
+    /// Straight from the client: it has not logged in yet.
+    Tls { post_quantum: bool, pending: Pending },
+    /// From the system daemon, which checked the client's password (and, for a tunnel, its
+    /// encryption): neither is checked again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Daemon,
+}
+
+/// The first message of a connection, from someone who may be anyone.
+async fn read_first<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Result<ClientMsg> {
+    Ok(glidedesk_proto::read_msg_max(s, glidedesk_proto::MAX_LOGIN_MSG).await?)
+}
+
+/// A client's second connection: its forwarded ports, for as long as its session lasts.
+async fn tunnel<S>(
+    mut stream: S,
+    token: [u8; 16],
     peer: SocketAddr,
-    shared: &Arc<Shared>,
-    front: &Front,
-    logged_in: bool,
+    shared: &Shared,
+    policy: Policy,
+    post_quantum: bool,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    use subtle::ConstantTimeEq as _;
+    let alive = shared
+        .link
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|l| bool::from(l.token.ct_eq(&token)))
+        .map(|l| l.alive.subscribe());
+    let deny = if !post_quantum {
+        Err("tunnels need a post-quantum key exchange, which this client does not offer")
+    } else {
+        alive.ok_or("no such session")
+    };
+    let mut alive = match deny {
+        Ok(a) => a,
+        Err(reason) => {
+            glidedesk_proto::write_msg(&mut stream, &ServerMsg::Denied(reason.into())).await?;
+            bail!("tunnel denied: {reason}");
+        }
+    };
+    let attached = ServerMsg::Attached {
+        ports: policy.allow,
+        usb: false,
+    };
+    glidedesk_proto::write_msg(&mut stream, &attached).await?;
+    info!(%peer, "Tunnel open");
+    let (mux, incoming) = Mux::start(stream, Side::Server);
+    tokio::select! {
+        () = forward::serve(mux.clone(), incoming, policy, |inc| {
+            inc.refuse("this server does not take that");
+        }) => {}
+        // Only an error: nothing is ever sent, the sender goes with the session.
+        _ = alive.changed() => {}
+    }
+    mux.close();
+    Ok(())
+}
+
+/// One client, which has sent its `first` message.
+async fn connection<S>(
+    stream: S,
+    first: ClientMsg,
+    peer: SocketAddr,
+    shared: &Arc<Shared>,
+    front: &Front,
+    via: Via,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (post_quantum, pending) = match via {
+        Via::Tls {
+            post_quantum,
+            pending,
+        } => (post_quantum, Some(pending)),
+        Via::Daemon => (true, None),
+    };
+    let logged_in = pending.is_none();
+    if let ClientMsg::Attach { token } = first {
+        drop(pending);
+        return tunnel(stream, token, peer, shared, front.forward, post_quantum).await;
+    }
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let hello: ClientMsg = glidedesk_proto::read_msg(&mut rd).await?;
     let ClientMsg::Hello {
         version,
         user,
@@ -642,12 +758,12 @@ where
         height,
         codecs,
         refresh,
-    } = hello
+    } = first
     else {
         bail!("expected Hello");
     };
     let ip = peer.ip();
-    if !logged_in && let Some(wait) = front.auth_limiter.check(ip) {
+    if !logged_in && let Err(wait) = front.auth_limiter.attempt(ip) {
         let reason = format!(
             "too many failed attempts; try again in {:.0}s",
             wait.as_secs_f64().max(1.0)
@@ -664,8 +780,7 @@ where
             glidedesk_proto::VERSION
         ))
     } else if !valid_creds {
-        let lockout = front.auth_limiter.record_failure(ip);
-        if let Some(wait) = lockout {
+        if let Some(wait) = front.auth_limiter.check(ip) {
             tracing::warn!(%peer, lockout_secs = wait.as_secs(), "Authentication failed; backoff applied");
         } else {
             tracing::warn!(%peer, "Authentication failed");
@@ -679,6 +794,7 @@ where
         glidedesk_proto::write_msg(&mut wr, &ServerMsg::Denied(reason.clone())).await?;
         bail!("denied: {reason}");
     }
+    drop(pending);
     let codec = codecs
         .iter()
         .find_map(|c| match c {
@@ -709,6 +825,8 @@ where
         yuv444: false,
         layout: false,
         video: HashMap::new(),
+        replay: ReplayWindow::default(),
+        alive: watch::Sender::new(()),
     });
     for v in shared.video.lock().unwrap().values() {
         v.reset();
@@ -899,7 +1017,7 @@ where
                 let Some(clipboard) = &front.clipboard else {
                     continue;
                 };
-                let bytes: u64 = entries.iter().map(|e| e.size).sum();
+                let bytes = files::total(&entries);
                 if bytes > FILES_LIMIT {
                     warn!(bytes, "The client's copied files are too large to fetch");
                     continue;
@@ -980,7 +1098,9 @@ where
                     }
                 }
             }
-            ClientMsg::Hello { .. } => warn!("Second Hello ignored"),
+            ClientMsg::Hello { .. } | ClientMsg::Attach { .. } => {
+                warn!("A second login on the same connection ignored");
+            }
         }
     };
     input.keyboard(KeyboardEvent::Synchronize(
@@ -1103,11 +1223,13 @@ pub(crate) fn forward_input(input: &mut InputForwarder, pos: &mut (u16, u16), ev
             KeyboardEvent::Pressed {
                 code: scancode,
                 extended,
+                extended1: false,
             }
         } else {
             KeyboardEvent::Released {
                 code: scancode,
                 extended,
+                extended1: false,
             }
         }),
         InputEvent::Unicode { ch, down } => {

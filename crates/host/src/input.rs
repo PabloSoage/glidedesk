@@ -130,6 +130,8 @@ impl InputBackend for MutterInput {
     }
 }
 
+const KEY_PAUSE: u32 = 119;
+
 /// Translates a set-1 scan code (with the E0 prefix flag) to an evdev key code.
 ///
 /// Without the prefix, codes 1..=0x58 are the evdev codes themselves. The E0 codes are
@@ -153,7 +155,7 @@ pub fn scancode_to_evdev(code: u8, extended: bool) -> Option<u32> {
         0x35 => 98,  // KEY_KPSLASH
         0x37 => 99,  // KEY_SYSRQ (Print Screen)
         0x38 => 100, // KEY_RIGHTALT (AltGr)
-        0x46 => 119, // KEY_PAUSE (Ctrl+Break)
+        0x46 => KEY_PAUSE, // Ctrl+Break
         0x47 => 102, // KEY_HOME
         0x48 => 103, // KEY_UP
         0x49 => 104, // KEY_PAGEUP
@@ -192,6 +194,9 @@ pub struct InputForwarder {
     /// Keys held down. Mutter rejects a release of a key that is not down and a second
     /// press of one that is; clients send both (key repeat, focus synchronisation).
     pressed: std::collections::HashSet<u32>,
+    /// The first half of Pause arrived (E1 1D): the 45 that follows is its second half,
+    /// not Num Lock.
+    pause: bool,
     /// The backend takes touch input.
     touch: bool,
     /// Without touch input: the finger driving the pointer.
@@ -238,6 +243,7 @@ impl InputForwarder {
             tx,
             wheel: (0, 0),
             pressed: Default::default(),
+            pause: false,
             touch,
             primary: None,
         }
@@ -317,10 +323,27 @@ fn button_code(b: MouseButton) -> Option<i32> {
 impl RdpServerInputHandler for InputForwarder {
     fn keyboard(&mut self, event: KeyboardEvent) {
         match event {
-            KeyboardEvent::Pressed { code, extended }
-            | KeyboardEvent::Released { code, extended } => {
+            KeyboardEvent::Pressed {
+                code,
+                extended,
+                extended1,
+            }
+            | KeyboardEvent::Released {
+                code,
+                extended,
+                extended1,
+            } => {
                 let down = matches!(event, KeyboardEvent::Pressed { .. });
-                match scancode_to_evdev(code, extended) {
+                if std::mem::take(&mut self.pause) && code == 0x45 && !extended {
+                    return;
+                }
+                let key = if extended1 {
+                    self.pause = code == 0x1d;
+                    self.pause.then_some(KEY_PAUSE)
+                } else {
+                    scancode_to_evdev(code, extended)
+                };
+                match key {
                     // Mutter generates key repeat itself, so a repeated press is dropped.
                     Some(k) if down && self.pressed.insert(k) => self.send(Input::Key(k, true)),
                     Some(k) if !down && self.pressed.remove(&k) => self.send(Input::Key(k, false)),
@@ -382,6 +405,45 @@ mod tests {
         assert_eq!(scancode_to_evdev(0x1e, false), Some(30)); // A
         assert_eq!(scancode_to_evdev(0x01, false), Some(1)); // Esc
         assert_eq!(scancode_to_evdev(0x58, false), Some(88)); // F12
+    }
+
+    #[test]
+    fn pause_is_not_ctrl_and_num_lock() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut f = InputForwarder {
+            tx,
+            wheel: (0, 0),
+            pressed: Default::default(),
+            pause: false,
+            touch: false,
+            primary: None,
+        };
+        let key = |code, extended1, down| {
+            if down {
+                KeyboardEvent::Pressed {
+                    code,
+                    extended: false,
+                    extended1,
+                }
+            } else {
+                KeyboardEvent::Released {
+                    code,
+                    extended: false,
+                    extended1,
+                }
+            }
+        };
+        for down in [true, false] {
+            f.keyboard(key(0x1d, true, down));
+            f.keyboard(key(0x45, false, down));
+        }
+        // Num Lock by itself still works.
+        f.keyboard(key(0x45, false, true));
+        let mut got = Vec::new();
+        while let Ok(Input::Key(k, down)) = rx.try_recv() {
+            got.push((k, down));
+        }
+        assert_eq!(got, [(KEY_PAUSE, true), (KEY_PAUSE, false), (0x45, true)]);
     }
 
     #[test]

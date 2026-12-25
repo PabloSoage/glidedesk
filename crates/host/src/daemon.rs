@@ -33,8 +33,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use glidedesk_proto::crypto::{Direction, PacketKey};
-use glidedesk_proto::{ClientMsg, ServerMsg, read_msg, write_msg};
+use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
+use glidedesk_proto::limit::{Gate, LOGIN_TIME, Pending};
+use glidedesk_proto::{ClientMsg, MAX_LOGIN_MSG, ServerMsg, read_msg, read_msg_max, write_msg};
 use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
@@ -228,22 +229,44 @@ pub async fn run(opts: Options) -> Result<()> {
         relay,
         starting: tokio::sync::Mutex::new(()),
     });
+    let gate = Gate::new();
     loop {
-        let (tcp, peer) = tcp.accept().await?;
+        let (tcp, peer) = match tcp.accept().await {
+            Ok(c) => c,
+            // The client gave up already, or there are no file descriptors for a moment.
+            Err(e) => {
+                warn!(%e, "Accepting a connection failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some(pending) = gate.enter(peer.ip()) else {
+            debug!(%peer, "Too many connections without a login");
+            continue;
+        };
         let _ = tcp.set_nodelay(true);
         let daemon = Arc::clone(&daemon);
         tokio::spawn(async move {
             info!(%peer, "Native client connecting");
-            let r = daemon.client(tcp, peer).await;
+            let r = daemon.client(tcp, peer, pending).await;
             info!(%peer, error = ?r.err().map(|e| format!("{e:#}")), "Native client disconnected");
         });
     }
 }
 
 impl Daemon {
-    async fn client(&self, tcp: TcpStream, peer: SocketAddr) -> Result<()> {
-        let mut tls = self.tls.accept(tcp).await.context("TLS handshake")?;
-        let hello: ClientMsg = read_msg(&mut tls).await?;
+    async fn client(&self, tcp: TcpStream, peer: SocketAddr, pending: Pending) -> Result<()> {
+        let (mut tls, hello) = tokio::time::timeout(LOGIN_TIME, async {
+            let mut tls = self.tls.accept(tcp).await.context("TLS handshake")?;
+            let first: ClientMsg = read_msg_max(&mut tls, MAX_LOGIN_MSG).await?;
+            anyhow::Ok((tls, first))
+        })
+        .await
+        .context("no login in time")??;
+        if let ClientMsg::Attach { token } = hello {
+            drop(pending);
+            return self.tunnel(tls, peer, token).await;
+        }
         let ClientMsg::Hello {
             version,
             user,
@@ -257,7 +280,7 @@ impl Daemon {
             bail!("expected Hello");
         };
         let ip = peer.ip();
-        if let Some(wait) = self.limiter.check(ip) {
+        if let Err(wait) = self.limiter.attempt(ip) {
             let reason = format!(
                 "too many failed attempts; try again in {:.0}s",
                 wait.as_secs_f64().max(1.0)
@@ -265,13 +288,14 @@ impl Daemon {
             return deny(&mut tls, reason).await;
         }
         let Some(account) = self.log_in(&user, &password) else {
-            match self.limiter.record_failure(ip) {
+            match self.limiter.check(ip) {
                 Some(wait) => warn!(%peer, user, lockout_secs = wait.as_secs(), "Authentication failed; backoff applied"),
                 None => warn!(%peer, user, "Authentication failed"),
             }
             return deny(&mut tls, "wrong user name or password".to_owned()).await;
         };
         self.limiter.record_success(ip);
+        drop(pending);
         info!(%peer, user, "Logged in");
 
         let (mut host, udp_port) = match self.session(&account, peer).await {
@@ -294,10 +318,12 @@ impl Daemon {
         write_msg(&mut host, &hello).await?;
         let first: ServerMsg = read_msg(&mut host).await?;
         let route = match &first {
-            ServerMsg::Welcome { key, .. } => Some(
-                self.relay
-                    .add(key, SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))?,
-            ),
+            ServerMsg::Welcome { key, token, .. } => Some(self.relay.add(
+                key,
+                *token,
+                account.uid,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)),
+            )?),
             _ => None,
         };
         write_msg(&mut tls, &first).await?;
@@ -313,6 +339,30 @@ impl Daemon {
                 Ok(())
             }
         }
+    }
+
+    /// A client's second connection ([`ClientMsg::Attach`]): to the host of the session it
+    /// has the token of, which runs as that user and forwards the ports.
+    async fn tunnel(
+        &self,
+        mut tls: tokio_rustls::server::TlsStream<TcpStream>,
+        peer: SocketAddr,
+        token: [u8; 16],
+    ) -> Result<()> {
+        // The host only sees this end's Unix socket, so this is checked here.
+        if !glidedesk_proto::tls::is_post_quantum(tls.get_ref().1) {
+            let reason = "tunnels need a post-quantum key exchange";
+            return deny(&mut tls, reason.to_owned()).await;
+        }
+        let Some(uid) = self.relay.user_of(&token) else {
+            return deny(&mut tls, "no such session".to_owned()).await;
+        };
+        let (mut host, _) = handover::connect(uid, peer).await?;
+        write_msg(&mut host, &ClientMsg::Attach { token }).await?;
+        if let Err(e) = tokio::io::copy_bidirectional(&mut tls, &mut host).await {
+            debug!(%peer, %e, "Tunnel ended");
+        }
+        Ok(())
     }
 
     /// The account of `user` if `password` is its system password and it may have a
@@ -426,6 +476,11 @@ struct Relay {
 struct Route {
     id: u64,
     key: PacketKey,
+    /// The session's, and the user it runs as.
+    token: [u8; 16],
+    uid: u32,
+    /// The client's packets already relayed.
+    replay: Mutex<ReplayWindow>,
     /// Connected to the host's loopback port.
     local: UdpSocket,
     /// Where the client's datagrams come from.
@@ -472,7 +527,13 @@ impl Relay {
     }
 
     /// A route to the host listening on `host` for the session sealed with `key`.
-    fn add(self: &Arc<Self>, key: &[u8; 32], host: SocketAddr) -> Result<RouteGuard> {
+    fn add(
+        self: &Arc<Self>,
+        key: &[u8; 32],
+        token: [u8; 16],
+        uid: u32,
+        host: SocketAddr,
+    ) -> Result<RouteGuard> {
         let s = socket2::Socket::new(
             socket2::Domain::IPV4,
             socket2::Type::DGRAM,
@@ -486,6 +547,9 @@ impl Relay {
         let route = Arc::new(Route {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             key: PacketKey::new(key),
+            token,
+            uid,
+            replay: Mutex::default(),
             local,
             client: Mutex::new(None),
         });
@@ -497,6 +561,14 @@ impl Relay {
             id,
             task,
         })
+    }
+
+    /// The user whose session has this token.
+    fn user_of(&self, token: &[u8; 16]) -> Option<u32> {
+        use subtle::ConstantTimeEq as _;
+        let routes = self.routes.lock().unwrap();
+        let route = routes.iter().find(|r| bool::from(r.token.ct_eq(token)))?;
+        Some(route.uid)
     }
 
     /// Datagrams from clients to their hosts.
@@ -518,10 +590,16 @@ impl Relay {
                     .iter()
                     .filter(|r| *r.client.lock().unwrap() == Some(from))
                     .chain(routes.iter())
-                    .find(|r| r.key.open(Direction::ToServer, packet).is_some())
-                    .cloned()
+                    .find_map(|r| {
+                        let (seq, _) = r.key.open(Direction::ToServer, packet)?;
+                        Some((Arc::clone(r), seq))
+                    })
             };
-            let Some(route) = route else { continue };
+            let Some((route, seq)) = route else { continue };
+            // A recorded packet sent again from elsewhere must not take the video there.
+            if !route.replay.lock().unwrap().accept(seq) {
+                continue;
+            }
             {
                 let mut client = route.client.lock().unwrap();
                 if *client != Some(from) {

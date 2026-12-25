@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use sha2::Digest;
-use tracing::info;
 
 /// Asks the user whether to trust a server seen for the first time (its fingerprint).
 pub type Confirm = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
@@ -15,7 +14,7 @@ pub type Confirm = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
 pub struct Trust {
     /// Fingerprint the certificate must have.
     pub pinned: Option<[u8; 32]>,
-    /// For a server with no pin; without it any certificate is accepted (and logged).
+    /// For a server with no pin; without it the server is refused.
     pub confirm: Option<Confirm>,
 }
 
@@ -29,6 +28,14 @@ impl std::fmt::Debug for Trust {
 }
 
 impl Trust {
+    /// Any server at all, whoever answers: for tests only.
+    pub fn anyone() -> Self {
+        Self {
+            pinned: None,
+            confirm: Some(Arc::new(|_| true)),
+        }
+    }
+
     /// Whether to go on with a server whose certificate has fingerprint `fp`.
     pub fn check(&self, fp: &[u8; 32]) -> Result<(), String> {
         match (self.pinned, &self.confirm) {
@@ -46,10 +53,10 @@ impl Trust {
                     Err("the server certificate was not trusted".into())
                 }
             }
-            (None, None) => {
-                info!(fingerprint = hex(fp), "Server certificate (not pinned)");
-                Ok(())
-            }
+            (None, None) => Err(format!(
+                "nothing says whether to trust this server (its fingerprint is {})",
+                hex(fp)
+            )),
         }
     }
 }
@@ -114,6 +121,8 @@ mod tests {
             confirm: Some(Arc::new(|_| false)),
         };
         assert!(refuse.check(&a).is_err());
-        assert!(Trust::default().check(&a).is_ok());
+        // Nobody to ask: no.
+        assert!(Trust::default().check(&a).is_err());
+        assert!(Trust::anyone().check(&a).is_ok());
     }
 }

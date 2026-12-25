@@ -215,9 +215,17 @@ impl MoonlightInput {
                     return;
                 };
                 self.input.keyboard(if kind == KEY_DOWN {
-                    KeyboardEvent::Pressed { code, extended }
+                    KeyboardEvent::Pressed {
+                        code,
+                        extended,
+                        extended1: false,
+                    }
                 } else {
-                    KeyboardEvent::Released { code, extended }
+                    KeyboardEvent::Released {
+                        code,
+                        extended,
+                        extended1: false,
+                    }
                 });
             }
             MOUSE_ABS => {

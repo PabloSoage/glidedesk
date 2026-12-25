@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use glidedesk_client::gfx::{SharedSink, VideoCodec, VideoSink};
 use glidedesk_client::session::Input;
+use glidedesk_client::trust::Trust;
+use glidedesk_tunnel::forward::{Forward, Forwards};
 use openh264::formats::YUVSource;
 use rayon::prelude::*;
 use tracing::{debug, warn};
@@ -45,6 +47,38 @@ struct Args {
     /// Open this app of the server instead of the desktop (native protocol).
     #[arg(long)]
     app: Option<String>,
+    /// SHA-256 fingerprint of the server's certificate (64 hex digits; colons allowed).
+    /// Without it, the one trusted at the first connection, or a question on the terminal.
+    #[arg(long, value_parser = glidedesk_client::trust::parse_fingerprint)]
+    fingerprint: Option<[u8; 32]>,
+    /// Bring a port of the server's side here, as `ssh -L`: PORT, PORT:HOST:PORT or
+    /// ADDRESS:PORT:HOST:PORT. Repeatable (native protocol).
+    #[arg(short = 'L', value_name = "FORWARD", value_parser = Forward::local)]
+    local: Vec<Forward>,
+    /// Take a port of this side to the server, as `ssh -R`. Repeatable (native protocol).
+    #[arg(short = 'R', value_name = "FORWARD", value_parser = Forward::remote)]
+    remote: Vec<Forward>,
+}
+
+/// The fingerprint given, the one saved, or the user's answer on the terminal.
+fn trust(a: &Args, port: u16) -> Trust {
+    if a.fingerprint.is_some() {
+        return Trust {
+            pinned: a.fingerprint,
+            confirm: None,
+        };
+    }
+    let name = a.host.clone();
+    glidedesk_client::known::trust(&a.host, port, move |fp| {
+        eprintln!(
+            "First connection to {name}:{port}. Server certificate SHA-256:\n{}\n\
+             Compare it with the one the server logs at start. Trust this server? [y/N]",
+            glidedesk_client::trust::hex(fp)
+        );
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).is_ok()
+            && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    })
 }
 
 /// Connects to $DISPLAY. Besides the usual lookup: Linux X servers that only listen on the
@@ -364,29 +398,32 @@ pub fn main() -> Result<()> {
         let a = args.clone();
         runtime.spawn(async move {
             let r = if a.rdp {
+                let port = a.port.unwrap_or(3389);
                 let opts = glidedesk_client::session::ConnectOptions {
+                    trust: trust(&a, port),
                     host: a.host,
-                    port: a.port.unwrap_or(3389),
+                    port,
                     username: a.user,
                     password: a.password,
                     width: a.width,
                     height: a.height,
-                    trust: Default::default(),
                 };
                 glidedesk_client::session::run(opts, sink, rx).await
             } else {
+                let port = a.port.unwrap_or(glidedesk_proto::DEFAULT_PORT);
                 let opts = glidedesk_client::native::NativeOptions {
+                    trust: trust(&a, port),
                     host: a.host,
-                    port: a.port.unwrap_or(glidedesk_proto::DEFAULT_PORT),
+                    port,
                     username: a.user,
                     password: a.password,
                     width: a.width,
                     height: a.height,
                     codecs: vec![VideoCodec::H264],
                     refresh: 60,
-                    trust: Default::default(),
                     app: a.app,
                     monitors: Vec::new(),
+                    forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await

@@ -4,7 +4,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+
+pub use glidedesk_client::known::{KnownHosts, config_dir};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Profile {
@@ -26,6 +27,12 @@ pub struct Profile {
     /// Monitors of this computer to show the desktop on: `all`, or numbers such as `1,2`
     /// (see `--monitors`).
     pub monitors: Option<String>,
+    /// Ask for HEVC 4:4:4.
+    pub yuv444: Option<bool>,
+    /// Ports to forward: `local:8080:localhost:80` brings the server's port 80 here as 8080
+    /// (`-L`), `remote:…` takes one of this side there (`-R`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<String>,
 }
 
 impl Profile {
@@ -41,24 +48,6 @@ impl Profile {
         let text = toml::to_string_pretty(self).context("serializing profile")?;
         fs::write(path, text).with_context(|| format!("writing profile {}", path.display()))?;
         Ok(())
-    }
-}
-
-pub fn config_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| ".".into())
-            .join("glidedesk")
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| ".".into())
-            .join("glidedesk")
     }
 }
 
@@ -103,53 +92,6 @@ impl History {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct KnownHosts {
-    #[serde(default)]
-    pub hosts: std::collections::HashMap<String, String>,
-}
-
-impl KnownHosts {
-    pub fn load() -> Self {
-        let file = config_dir().join("known_hosts.toml");
-        fs::read_to_string(file)
-            .ok()
-            .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default()
-    }
-
-    pub fn get(&self, host: &str, port: u16) -> Option<[u8; 32]> {
-        let key = format!("{host}:{port}");
-        let hex_str = self.hosts.get(&key)?;
-        let bytes = hex::decode(hex_str).ok()?;
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            Some(arr)
-        } else {
-            None
-        }
-    }
-
-    pub fn set(&mut self, host: &str, port: u16, fp: &[u8; 32]) {
-        let key = format!("{host}:{port}");
-        self.hosts.insert(key, hex::encode(fp));
-    }
-
-    pub fn forget(&mut self, host: &str, port: u16) {
-        let key = format!("{host}:{port}");
-        self.hosts.remove(&key);
-    }
-
-    pub fn save(&self) -> Result<()> {
-        let dir = config_dir();
-        fs::create_dir_all(&dir)?;
-        let text = toml::to_string_pretty(self)?;
-        fs::write(dir.join("known_hosts.toml"), text)?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +116,8 @@ mod tests {
                 "eeeecd4bc30d461bd13e236cb674a734b3f2198ccf60ccfac11fe740c4ee9573".into(),
             ),
             monitors: Some("1,2".into()),
+            yuv444: Some(true),
+            forwards: vec!["local:8080:localhost:80".into()],
         };
 
         let temp_dir = std::env::temp_dir().join(format!("glidedesk-test-{}", std::process::id()));
@@ -192,26 +136,13 @@ mod tests {
         assert_eq!(loaded.codec, Some(crate::CodecChoice::Hevc));
         assert_eq!(loaded.clipboard, Some(false));
         assert_eq!(loaded.monitors.as_deref(), Some("1,2"));
+        assert_eq!(loaded.forwards, ["local:8080:localhost:80"]);
         assert_eq!(
             loaded.fingerprint.as_deref(),
             Some("eeeecd4bc30d461bd13e236cb674a734b3f2198ccf60ccfac11fe740c4ee9573")
         );
 
         let _ = fs::remove_dir_all(temp_dir);
-    }
-
-    #[test]
-    fn test_known_hosts_hex() {
-        let mut kh = KnownHosts::default();
-        let fp: [u8; 32] = [42u8; 32];
-        let key = "192.168.1.136:3391";
-        kh.hosts.insert(key.into(), hex::encode(fp));
-
-        let retrieved = kh.get("192.168.1.136", 3391);
-        assert_eq!(retrieved, Some(fp));
-
-        kh.forget("192.168.1.136", 3391);
-        assert!(kh.get("192.168.1.136", 3391).is_none());
     }
 
     #[test]

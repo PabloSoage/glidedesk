@@ -2,6 +2,8 @@ package io.github.pablosoage.glidedesk.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -16,6 +18,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
+import java.security.MessageDigest
 import kotlin.concurrent.thread
 
 /**
@@ -102,39 +105,76 @@ object AppUpdate {
             assets = if (assets == null) emptyList() else (0 until assets.length()).mapNotNull { i ->
                 val a = assets.getJSONObject(i)
                 val url = a.optString("browser_download_url").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                Releases.Asset(a.optString("name"), url, a.optLong("size"))
+                Releases.Asset(a.optString("name"), url, a.optLong("size"), Releases.sha256Of(a.optString("digest")))
             },
             draft = o.optBoolean("draft", false),
         )
     }
 
     private fun get(url: String): String {
-        val c = URI(url).toURL().openConnection() as HttpURLConnection
+        val c = open(url, "application/vnd.github+json")
         try {
-            c.connectTimeout = 15_000
-            c.readTimeout = 30_000
-            c.setRequestProperty("Accept", "application/vnd.github+json")
-            c.setRequestProperty("User-Agent", USER_AGENT)
-            if (c.responseCode !in 200..299) throw IOException("GitHub HTTP " + c.responseCode)
             return c.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
         } finally {
             c.disconnect()
         }
     }
 
-    /** Downloads the APK into `cacheDir/updates/`, reporting 0..1, or -1 when the size is unknown. */
+    /** A successful GET. Follows the redirects itself, so that each stays on GitHub and HTTPS. */
+    private fun open(url: String, accept: String): HttpURLConnection {
+        var at = url
+        repeat(MAX_REDIRECTS) {
+            if (!Releases.isTrusted(at)) throw IOException("Not a GitHub address: $at")
+            val c = URI(at).toURL().openConnection() as HttpURLConnection
+            c.connectTimeout = 15_000
+            c.readTimeout = 30_000
+            c.instanceFollowRedirects = false
+            c.setRequestProperty("Accept", accept)
+            c.setRequestProperty("User-Agent", USER_AGENT)
+            val code = try {
+                c.responseCode
+            } catch (e: IOException) {
+                c.disconnect()
+                throw e
+            }
+            if (code in 200..299) return c
+            val to = c.getHeaderField("Location")
+            c.disconnect()
+            if (code !in 300..399 || to == null) throw IOException("GitHub HTTP $code")
+            at = URI(at).resolve(to).toString()
+        }
+        throw IOException("Too many redirects")
+    }
+
+    /**
+     * What is wrong with a downloaded APK, or null: it must be this app, signed with the same
+     * key, and newer. Android checks the signature again when installing over this app; here
+     * the user learns it before any installer opens.
+     */
+    private fun problem(context: Context, apk: File): String? {
+        val pm = context.packageManager
+        val flags = PackageManager.GET_SIGNING_CERTIFICATES
+        val new = pm.getPackageArchiveInfo(apk.path, flags) ?: return "it is not an app"
+        val installed = pm.getPackageInfo(context.packageName, flags)
+        if (new.packageName != installed.packageName) return "it is another app, ${new.packageName}"
+        fun signers(p: PackageInfo) =
+            p.signingInfo?.apkContentsSigners.orEmpty().map { it.toCharsString() }.toSet()
+        val key = signers(new)
+        if (key.isEmpty() || key != signers(installed)) return "it is signed with another key"
+        if (new.longVersionCode < installed.longVersionCode) return "it is older than this one"
+        return null
+    }
+
+    /** Downloads the APK into `cacheDir/updates/`, reporting 0..1, or -1 when the size is unknown, and checks it. */
     fun download(context: Context, apk: Releases.Asset, onProgress: (Float) -> Unit): File {
         val dir = File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
         // Never keep an old APK around.
         dir.listFiles()?.forEach { it.delete() }
-        val out = File(dir, apk.name)
-        val c = URI(apk.url).toURL().openConnection() as HttpURLConnection
+        // Not the release's own name for it, which could lead out of the folder.
+        val out = File(dir, APK)
+        val sha = MessageDigest.getInstance("SHA-256")
+        val c = open(apk.url, "application/octet-stream")
         try {
-            c.connectTimeout = 15_000
-            c.readTimeout = 30_000
-            c.instanceFollowRedirects = true
-            c.setRequestProperty("User-Agent", USER_AGENT)
-            if (c.responseCode !in 200..299) throw IOException("HTTP " + c.responseCode)
             val total = c.contentLengthLong.takeIf { it > 0 } ?: apk.size.takeIf { it > 0 } ?: -1L
             c.inputStream.use { input ->
                 out.outputStream().use { output ->
@@ -144,12 +184,17 @@ object AppUpdate {
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
+                        sha.update(buffer, 0, read)
                         done += read
+                        if (done > MAX_APK) throw IOException("Too large to be this app")
                         onProgress(if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else -1f)
                     }
                     if (total > 0 && done != total) throw IOException("Cut short at $done of $total bytes")
                 }
             }
+            val got = sha.digest().joinToString("") { "%02x".format(it) }
+            if (apk.sha256 != null && got != apk.sha256) throw IOException("The download is not the file of the release")
+            problem(context, out)?.let { throw IOException("The download was discarded: $it") }
         } catch (e: Exception) {
             out.delete()
             throw e
@@ -218,5 +263,8 @@ object AppUpdate {
     }
 
     private const val UPDATES_DIR = "updates"
+    private const val APK = "glidedesk.apk"
+    private const val MAX_APK = 512L * 1024 * 1024
+    private const val MAX_REDIRECTS = 5
     private const val USER_AGENT = "glidedesk-updater"
 }

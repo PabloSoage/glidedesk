@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glidedesk_proto::InputEvent;
+use glidedesk_proto::limit::{Gate, LOGIN_TIME};
 use ironrdp_server::{KeyboardEvent, RdpServerInputHandler};
 use serde::Deserialize;
 use str0m::bwe::{Bitrate, BweKind};
@@ -399,20 +400,37 @@ impl Server {
             Arc::clone(&front),
         ));
         info!(bind = %front.bind, "Listening for browsers (https://<host>:{})", front.bind.port());
+        let gate = Gate::new();
         loop {
-            let (tcp, peer) = self.tcp.accept().await?;
-            let local = tcp.local_addr()?;
+            let (tcp, peer) = match self.tcp.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    debug!(%e, "Accepting a connection failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let Some(pending) = gate.enter(peer.ip()) else {
+                continue;
+            };
+            let Ok(local) = tcp.local_addr() else {
+                continue;
+            };
             let (acceptor, shared, front) = (
                 acceptor.clone(),
                 Arc::clone(&self.shared),
                 Arc::clone(&front),
             );
             tokio::spawn(async move {
-                let r = async {
+                // Counted until the answer is sent.
+                let _pending = pending;
+                let r = tokio::time::timeout(LOGIN_TIME, async {
                     let tls = acceptor.accept(tcp).await.context("TLS handshake")?;
                     http(tls, peer, local.ip(), &shared, &front).await
-                }
-                .await;
+                })
+                .await
+                .context("the request took too long")
+                .flatten();
                 if let Err(e) = r {
                     debug!(%peer, error = format!("{e:#}"), "Web request failed");
                 }
@@ -721,6 +739,18 @@ struct OfferMsg {
     app: Option<String>,
 }
 
+/// Whether a request with this `Origin` comes from the page served as `host` (or from a
+/// program: browsers always send it with a POST).
+fn same_origin(origin: Option<&str>, host: Option<&str>) -> bool {
+    match (origin, host) {
+        (None, _) => true,
+        (Some(o), Some(h)) => o
+            .strip_prefix("https://")
+            .is_some_and(|o| o.eq_ignore_ascii_case(h)),
+        (Some(_), None) => false,
+    }
+}
+
 /// One request per connection: `GET /` or `POST /offer`.
 async fn http<S>(
     mut s: S,
@@ -754,10 +784,18 @@ where
         first.next().unwrap_or_default(),
         first.next().unwrap_or_default(),
     );
-    let length: usize = lines
+    let headers: Vec<(&str, &str)> = lines
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse().ok())
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|&(_, v)| v)
+    };
+    let length: usize = header("content-length")
+        .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if length > 256 << 10 {
         bail!("request body too large");
@@ -771,11 +809,22 @@ where
         }
         body.extend_from_slice(&chunk[..n]);
     }
+    // Only the page's own scripts and styles run in it, and only this page may log in.
+    let nonce: String = glidedesk_proto::random::<16>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let (status, kind, out) = match (method, path) {
+        ("POST", "/offer") if !same_origin(header("origin"), header("host")) => (
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"not from this page".to_vec(),
+        ),
         ("GET", "/" | "/index.html") => (
             "200 OK",
             "text/html; charset=utf-8",
-            PAGE.as_bytes().to_vec(),
+            PAGE.replace("<script>", &format!("<script nonce=\"{nonce}\">"))
+                .into_bytes(),
         ),
         ("POST", "/offer") => match offer(&body, peer, local_ip, shared, front) {
             Ok(answer) => ("200 OK", "application/json", answer.into_bytes()),
@@ -795,7 +844,13 @@ where
         _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
     };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}'; \
+         style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; \
+         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n\
+         Connection: close\r\n\r\n",
         out.len()
     );
     s.write_all(header.as_bytes()).await?;
@@ -812,17 +867,17 @@ fn offer(
     shared: &Arc<Shared>,
     front: &Front,
 ) -> Result<String> {
+    // Read first: what is not a login does not count as a failed one.
+    let m: OfferMsg = serde_json::from_slice(body).context("reading the offer")?;
     let ip = peer.ip();
-    if let Some(wait) = front.auth_limiter.check(ip) {
+    if let Err(wait) = front.auth_limiter.attempt(ip) {
         bail!(
             "too many failed attempts; try again in {:.0}s",
             wait.as_secs_f64().max(1.0)
         );
     }
-    let m: OfferMsg = serde_json::from_slice(body).context("reading the offer")?;
     if !crate::auth::verify_credentials(&front.username, &front.password, &m.user, &m.password) {
-        let lockout = front.auth_limiter.record_failure(ip);
-        if let Some(wait) = lockout {
+        if let Some(wait) = front.auth_limiter.check(ip) {
             warn!(%peer, lockout_secs = wait.as_secs(), "Web authentication failed; backoff applied");
         } else {
             warn!(%peer, "Web authentication failed");
