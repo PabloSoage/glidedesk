@@ -14,6 +14,5 @@ updates:
     directory: /
     schedule: { interval: weekly }
     open-pull-requests-limit: 0
-  - package-ecosystem: vcpkg
-    directory: /
-    schedule: { interval: weekly }
+# Not vcpkg: Dependabot only proposes its tagged releases, which can be older than the baseline
+# in vcpkg.json and bring back an FFmpeg with known holes. Move that baseline by hand.
