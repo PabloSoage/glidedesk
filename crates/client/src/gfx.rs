@@ -51,6 +51,9 @@ pub trait VideoSink: Send {
     fn received(&mut self, _paths: Vec<std::path::PathBuf>) {}
     /// Something to tell the user once, such as how sending files went.
     fn notice(&mut self, _text: &str) {}
+    /// The session takes the microphone's sound now ([`crate::session::Input::Voice`]), or no
+    /// longer. The user has asked for it before.
+    fn microphone(&mut self, _on: bool) {}
     /// The apps the server can open instead of the desktop (native protocol, version 3).
     fn apps(&mut self, _names: &[String]) {}
     /// Access units handed over and not decoded yet. The native client acknowledges frames

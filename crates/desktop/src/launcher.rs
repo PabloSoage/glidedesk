@@ -76,6 +76,7 @@ pub struct Launcher {
     pub software_decode: bool,
     pub mute: bool,
     pub clipboard: bool,
+    pub microphone: bool,
     /// An app of the server to open instead of the desktop (empty: the desktop).
     pub app: String,
     /// Monitors to show the desktop on (`--monitors`; empty: the window).
@@ -121,6 +122,7 @@ impl Launcher {
             software_decode: false,
             mute: false,
             clipboard: true,
+            microphone: false,
             app: String::new(),
             monitors: String::new(),
             yuv444: false,
@@ -199,6 +201,7 @@ impl Launcher {
         self.software_decode = p.software_decode.unwrap_or(false);
         self.codec = p.codec.unwrap_or(CodecChoice::Auto);
         self.clipboard = p.clipboard.unwrap_or(true);
+        self.microphone = p.microphone.unwrap_or(false);
         self.app = p.app.unwrap_or_default();
         self.monitors = p.monitors.unwrap_or_default();
         self.yuv444 = p.yuv444.unwrap_or(false);
@@ -247,6 +250,7 @@ impl Launcher {
             fingerprint: self.fingerprint(),
             codec: (self.codec != CodecChoice::Auto).then_some(self.codec),
             clipboard: (!self.clipboard).then_some(false),
+            microphone: self.microphone.then_some(true),
             app: self.app(),
             monitors: self.monitors(),
             yuv444: self.yuv444.then_some(true),
@@ -309,6 +313,7 @@ impl Launcher {
             yuv444: self.yuv444,
             register_files: false,
             no_clipboard: !self.clipboard,
+            microphone: self.microphone,
             app: if self.rdp { None } else { self.app() },
             monitors,
             local,
@@ -622,7 +627,14 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                     ui.checkbox(&mut launcher.mute, "No sound");
                     ui.checkbox(
                         &mut launcher.clipboard,
-                        "Share the clipboard (text, glidedesk protocol)",
+                        "Share the clipboard (glidedesk protocol)",
+                    );
+                    ui.add_enabled(
+                        !launcher.rdp,
+                        egui::Checkbox::new(
+                            &mut launcher.microphone,
+                            "Use this computer's microphone in the session (Ctrl+Alt+M)",
+                        ),
                     );
                 });
                 ui.add_space(6.0);

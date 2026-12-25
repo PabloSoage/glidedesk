@@ -61,6 +61,11 @@ pub enum Event {
     ShowLog,
     #[cfg_attr(not(windows), allow(dead_code))]
     ShowPorts,
+    /// The user turns the microphone on or off.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ToggleMicrophone,
+    /// The session takes the microphone's sound, or no longer.
+    Microphone(bool),
 }
 
 pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
@@ -190,6 +195,10 @@ impl VideoSink for Sink {
 
     fn notice(&mut self, text: &str) {
         (self.notify)(Event::Notice(text.to_owned()));
+    }
+
+    fn microphone(&mut self, on: bool) {
+        (self.notify)(Event::Microphone(on));
     }
 
     fn layout(&mut self, monitors: &[glidedesk_proto::Monitor]) {

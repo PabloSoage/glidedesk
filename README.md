@@ -22,7 +22,7 @@ A remote desktop for Linux that aims to feel like Windows RDP, or better:
   - **Any web browser** (port 3390): open `https://<server>:3390`, log in, done. WebRTC
     carries the same hardware-encoded video (HEVC where the browser decodes it, else H.264),
     Opus sound, and the input; WebRTC's congestion control sets the bitrate.
-- **Ports, USB devices, clipboard and files** go through the same encrypted session: forward
+- **Ports, USB devices, microphone, clipboard and files** go through the same encrypted session: forward
   ports either way as `ssh -L`/`-R`, plug a USB device of the client into the server as in a
   virtual machine, copy text, pictures and files, or drop files on the window
   ([below](#ports-usb-devices-and-files)).
@@ -169,6 +169,7 @@ of every server and client follow below.
 | Desktop follows the window | FreeRDP: yes. `mstsc`: not yet | yes | yes |
 | Sound | yes | yes | yes (Opus) |
 | Clipboard | text, formatted text, pictures and files | the same (desktop and Android clients) | text |
+| Microphone | no | yes (desktop client, GNOME servers) | no |
 | Forwarded ports, USB devices | no | yes (desktop client; USB on Android too) | no |
 | Local drives and printers | not yet (see below) | no | no |
 | Pointer | drawn by the client | drawn by the client | drawn by the browser |
@@ -431,8 +432,8 @@ connection window). `--fingerprint <hex>` pins one without asking. To read it on
 ### Ports, USB devices and files
 
 With the native protocol. Ports and devices can be given on the command line, saved in a
-`.glidedesk` file, or added and removed during the session in the **Ports and USB** window
-(window menu, right click on the title bar), which also shows what is using them.
+`.glidedesk` file, or added and removed during the session in the **Ports and USB devices**
+window (Ctrl+Alt+P, or the window menu on Windows), which also shows what is using them.
 
 ```sh
 glidedesk <server> --user <user> -L 8080              # the server's port 8080, here
@@ -461,6 +462,11 @@ server's kernel and all of its users, which is why it is off until the server ru
 
 **Clipboard.** Text, formatted text, pictures and files, both ways, between Linux, Windows and
 Android (Android: text, formatted text and files). `--no-clipboard` turns it off.
+
+**Microphone.** `--microphone`, its box in the connection window, or Ctrl+Alt+M during the
+session: the session gets a microphone with this computer's sound, for calls and dictation,
+while it is on. For GNOME servers (Windows would need a virtual sound driver). Wear headphones:
+there is no echo cancellation.
 
 **Sending files.** Drop files or folders on the client's window, or share them from any
 Android app to glidedesk, and they land in the server user's downloads folder. The other way,
@@ -732,7 +738,7 @@ Moonlight versions from before 2024. What protects each part:
 | | Encryption | Key agreement | Who the server is |
 |---|---|---|---|
 | Native: login, input, clipboard, files | TLS 1.3 | X25519 + ML-KEM-768 (post-quantum) | certificate pinned on first use, or `--fingerprint` |
-| Native: video, sound | ChaCha20-Poly1305 with its own key per session, sent inside that TLS; replays are dropped | the same | the same |
+| Native: video, sound, microphone | ChaCha20-Poly1305 with its own key per session, sent inside that TLS; replays are dropped | the same | the same |
 | Native: forwarded ports, USB devices | a second TLS 1.3 connection, refused unless post-quantum | the same | the same |
 | RDP | TLS, only with NLA; never RDP's own encryption | what the client offers | what the client checks (`mstsc` asks) |
 | Browser | HTTPS and DTLS-SRTP | classical for the media: browsers offer nothing else | self-signed, or `--tls-cert` |

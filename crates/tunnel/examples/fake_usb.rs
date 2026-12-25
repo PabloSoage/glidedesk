@@ -5,6 +5,8 @@
 //!   disk's contents are in memory.
 //! - `fake_usb iso 1-1`: reads the isochronous endpoint of the device plugged in there and
 //!   checks what comes; with `alternate`, that of the interface's other setting.
+//! - `fake_usb daemon 1000`: attaches devices for that user's hosts, as `glidedesk-host
+//!   daemon --usb` does.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {}
@@ -17,8 +19,12 @@ async fn main() -> std::io::Result<()> {
         ["disk"] => linux::disk().await,
         ["iso", bus_id] => linux::iso(bus_id, 4).await,
         ["iso", bus_id, "alternate"] => linux::iso(bus_id, 3).await,
+        ["daemon", uid] => {
+            let uid: u32 = uid.parse().map_err(std::io::Error::other)?;
+            glidedesk_tunnel::usb::vhci::serve_hosts(move |u| u == uid).await
+        }
         _ => {
-            eprintln!("fake_usb disk | iso BUS-PORT [alternate]");
+            eprintln!("fake_usb disk | iso BUS-PORT [alternate] | daemon UID");
             std::process::exit(2);
         }
     }

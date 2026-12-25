@@ -221,7 +221,7 @@ pub async fn serve(
                         Ok(mut tcp) => {
                             debug!(host, port, "Forwarding a connection");
                             if let Ok(mut s) = inc.accept().await {
-                                let _ = tokio::io::copy_bidirectional(&mut s, &mut tcp).await;
+                                let _ = crate::mux::carry(&mut s, &mut tcp).await;
                             }
                         }
                         Err(e) => inc.refuse(&e.to_string()),
@@ -276,7 +276,7 @@ async fn listen_for_client(mux: Mux, listener: TcpListener, inc: Incoming) -> io
                 let mux = mux.clone();
                 conns.spawn(async move {
                     if let Ok(mut s) = mux.open(&Target::Accepted { listener: id }).await {
-                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
+                        let _ = crate::mux::carry(&mut tcp, &mut s).await;
                     }
                 });
             }
@@ -424,7 +424,7 @@ impl Forwards {
                     Ok(mut tcp) => {
                         let _count = this.count(&f);
                         if let Ok(mut s) = inc.accept().await {
-                            let _ = tokio::io::copy_bidirectional(&mut s, &mut tcp).await;
+                            let _ = crate::mux::carry(&mut s, &mut tcp).await;
                         }
                     }
                     Err(e) => inc.refuse(&e.to_string()),
@@ -490,7 +490,7 @@ impl Forwards {
                         match mux.open(&to).await {
                             Ok(mut s) => {
                                 let _count = this.count(&f);
-                                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
+                                let _ = crate::mux::carry(&mut tcp, &mut s).await;
                             }
                             Err(e) => info!(forward = %f, %e, "Connection not forwarded"),
                         }

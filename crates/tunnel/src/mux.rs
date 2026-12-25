@@ -34,6 +34,8 @@ use tokio::task::JoinHandle;
 pub const WINDOW: usize = 1 << 20;
 /// Largest DATA payload: small, so that streams take turns.
 const CHUNK: usize = 16 << 10;
+/// Buffer between a stream and what it carries, each way.
+const CARRY: usize = 64 << 10;
 /// Largest payload of any frame.
 const MAX_PAYLOAD: usize = 64 << 10;
 /// Streams open at once, both sides' together.
@@ -431,7 +433,7 @@ impl Stream {
         allowance: Arc<AtomicU32>,
         credit: Arc<Semaphore>,
     ) -> Self {
-        let (pipe, inside) = tokio::io::duplex(CHUNK * 2);
+        let (pipe, inside) = tokio::io::duplex(CARRY);
         let (rd, wr) = tokio::io::split(inside);
         tokio::spawn(async move {
             let _forget = Forget(Some((Arc::clone(&mux), id)));
@@ -542,6 +544,16 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.pipe).poll_shutdown(cx)
     }
+}
+
+/// Copies between a stream and a local connection until both directions have ended.
+pub(crate) async fn carry<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    // The default is 8 KiB: twice the system calls and wake-ups.
+    tokio::io::copy_bidirectional_with_sizes(a, b, CARRY, CARRY).await
 }
 
 async fn write_frames<W: AsyncWrite + Unpin>(wr: W, mut frames: mpsc::Receiver<Frame>) {

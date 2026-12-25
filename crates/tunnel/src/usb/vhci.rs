@@ -146,9 +146,16 @@ pub async fn serve_hosts(allowed: impl Fn(u32) -> bool) -> io::Result<()> {
             continue;
         };
         let uid = match host.peer_cred() {
-            Ok(c) if c.uid() == 0 || allowed(c.uid()) => c.uid(),
-            _ => continue,
+            Ok(c) => c.uid(),
+            Err(_) => continue,
         };
+        if uid != 0 && !allowed(uid) {
+            // Its request is read first: closing with it unread would lose the answer.
+            let _ = tokio::time::timeout(Duration::from_secs(1), host.readable()).await;
+            let _ = receive_with_fd(host.as_raw_fd());
+            let _ = host.try_write(b"ERR no client of yours is connected\n");
+            continue;
+        }
         // One after another, and none for long: it is a line and an ioctl.
         let r = tokio::time::timeout(Duration::from_secs(5), take_one(&host)).await;
         let answer = match r.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) {

@@ -188,6 +188,10 @@ pub enum ClientMsg {
     Send { id: u32, entries: Vec<FileEntry> },
     /// (Version 7.) How a [`ServerMsg::Send`] ended.
     Received { id: u32, error: Option<String> },
+    /// (Version 7.) The user turned the microphone on, or off. After a
+    /// [`ServerMsg::Microphone`] without error its sound goes in [`fec::AUDIO`] packets, PCM
+    /// 48 kHz mono S16.
+    Microphone(bool),
 }
 
 /// Part of a copy ([`clip`]).
@@ -304,6 +308,8 @@ pub enum ServerMsg {
     Send { id: u32, entries: Vec<FileEntry> },
     /// (Version 7.) How a [`ClientMsg::Send`] ended.
     Received { id: u32, error: Option<String> },
+    /// (Version 7.) The session has a microphone for the client's sound, or why not.
+    Microphone { error: Option<String> },
 }
 
 #[derive(Debug, thiserror::Error)]

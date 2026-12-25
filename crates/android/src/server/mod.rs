@@ -906,6 +906,12 @@ where
                 let error = Some("a phone server takes no files".to_owned());
                 let _ = ctl_tx.send(ServerMsg::Received { id, error });
             }
+            ClientMsg::Microphone(on) => {
+                if on {
+                    let error = Some("a phone server does not take it".to_owned());
+                    let _ = ctl_tx.send(ServerMsg::Microphone { error });
+                }
+            }
             ClientMsg::Hello { .. } | ClientMsg::Attach { .. } => warn!("Second login ignored"),
             // One screen: a client that asks for several monitors (version 6) gets it alone.
             ClientMsg::Monitors(_) => {

@@ -11,7 +11,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -163,8 +163,13 @@ fn input_event(i: Input) -> Option<ClientMsg> {
             height: height.min(u32::from(u16::MAX)) as u16,
         },
         Input::Clipboard(text) => ClientMsg::Clipboard(text),
-        // The last three are handled by the session loop.
-        Input::Disconnect | Input::Files(_) | Input::Content(_) | Input::SendFiles(_) => return None,
+        // All but the first are handled by the session loop.
+        Input::Disconnect
+        | Input::Files(_)
+        | Input::Content(_)
+        | Input::SendFiles(_)
+        | Input::Microphone(_)
+        | Input::Voice(_) => return None,
     })
 }
 
@@ -596,17 +601,20 @@ async fn session(
     let media_flowing = Arc::new(AtomicBool::new(false));
     let counts = Arc::new(std::sync::Mutex::new(LinkCount::default()));
 
+    // The number of the last packet sent: one never repeats under the same key.
+    let sent = Arc::new(AtomicU64::new(0));
+
     // UDP hello until media flows, then a keepalive every second (NAT mappings).
     let hello = {
-        let (udp, key, flowing) = (
+        let (udp, key, flowing, sent) = (
             Arc::clone(&udp),
             Arc::clone(&key),
             Arc::clone(&media_flowing),
+            Arc::clone(&sent),
         );
         tokio::spawn(async move {
-            let mut seq = 0u64;
             loop {
-                seq += 1;
+                let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
                 let p = key.seal(Direction::ToServer, seq, &fec::hello_packet(&token));
                 let _ = udp.send(&p).await;
                 let wait = if flowing.load(Ordering::Relaxed) {
@@ -752,6 +760,8 @@ async fn session(
     let mut downloads = files::Downloads::default();
     let mut copied = clip::Assembly::default();
     let mut copies = 0u32;
+    // The microphone: whether the user wants it, whether the server takes it.
+    let (mut mic_wanted, mut mic_on, mut voice_seq) = (false, false, 0u32);
     let result = loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -855,6 +865,16 @@ async fn session(
                     info!("{note}");
                     sink.lock().unwrap().notice(&note);
                 }
+                Ok(ServerMsg::Microphone { error }) => {
+                    // Turned off again meanwhile: nothing to do.
+                    if let Some(e) = error {
+                        mic_wanted = false;
+                        sink.lock().unwrap().notice(&format!("No microphone: {e}"));
+                    } else if mic_wanted {
+                        mic_on = true;
+                    }
+                    sink.lock().unwrap().microphone(mic_on);
+                }
                 Ok(ServerMsg::FileRead(r)) => {
                     let offer = offers.get(r.id);
                     let ctl = ctl_tx.clone();
@@ -882,6 +902,26 @@ async fn session(
                 }
             }
             i = input.recv() => match i {
+                Some(Input::Voice(pcm)) => {
+                    if mic_on {
+                        voice_seq = voice_seq.wrapping_add(1);
+                        let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
+                        let packet = fec::audio_packet(voice_seq, &pcm);
+                        let _ = udp.send(&key.seal(Direction::ToServer, seq, &packet)).await;
+                    }
+                }
+                Some(Input::Microphone(on)) => {
+                    if version >= 7 {
+                        mic_wanted = on;
+                        let _ = ctl_tx.send(ClientMsg::Microphone(on));
+                    } else if on {
+                        sink.lock().unwrap().notice("This server is too old to take the microphone");
+                    }
+                    if !on || version < 7 {
+                        mic_on = false;
+                        sink.lock().unwrap().microphone(false);
+                    }
+                }
                 Some(Input::Content(c)) => {
                     if version >= 7 && !c.is_plain() {
                         copies = copies.wrapping_add(1);

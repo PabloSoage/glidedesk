@@ -67,6 +67,8 @@ struct Link {
     /// Its UDP packets already seen: a recorded one sent again from elsewhere must not
     /// take the video there.
     replay: ReplayWindow,
+    /// Its microphone in the session, while it is on (version 7).
+    voice: Option<crate::voice::Voice>,
     /// Dropped with the link, which ends the client's tunnels.
     alive: watch::Sender<()>,
 }
@@ -596,6 +598,11 @@ fn udp_loop(shared: &Shared) {
         if !link.replay.accept(seq) {
             continue;
         }
+        if let Some(voice) = &link.voice
+            && let Some((_, pcm)) = fec::parse_audio(&plain)
+        {
+            voice.queue.push(pcm);
+        }
         if fec::parse_hello(&plain) == Some(link.token) && link.peer != Some(from) {
             info!(%from, "Native client media path open");
             let first = link.peer.is_none();
@@ -822,6 +829,7 @@ where
         layout: false,
         video: HashMap::new(),
         replay: ReplayWindow::default(),
+        voice: None,
         alive: watch::Sender::new(()),
     });
     for v in shared.video.lock().unwrap().values() {
@@ -1079,6 +1087,30 @@ where
                 o.0.remove(id);
                 if let Some(job) = o.1.remove(&id) {
                     let _ = job.done.send(error.map_or(Ok(()), Err));
+                }
+            }
+            ClientMsg::Microphone(on) => {
+                let voice = if on {
+                    match tokio::task::spawn_blocking(crate::voice::Voice::start).await? {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            warn!(%peer, error = format!("{e:#}"), "No microphone");
+                            let error = Some(e.to_string());
+                            let _ = ctl_tx.send(ServerMsg::Microphone { error });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                info!(%peer, on, "The client's microphone");
+                let mut link = shared.link.lock().unwrap();
+                if let Some(l) = link.as_mut().filter(|l| l.token == token) {
+                    l.voice = voice;
+                }
+                drop(link);
+                if on {
+                    let _ = ctl_tx.send(ServerMsg::Microphone { error: None });
                 }
             }
             ClientMsg::FileRead(r) => {

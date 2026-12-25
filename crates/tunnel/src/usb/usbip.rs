@@ -148,7 +148,7 @@ pub async fn share(d: &Local, mux: &Mux) -> io::Result<()> {
     // Its path here is nobody else's business.
     device.name.clone_from(&d.name);
     let mut stream = mux.open(&Target::Usb(device)).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut s).await?;
+    crate::mux::carry(&mut stream, &mut s).await?;
     Ok(())
 }
 

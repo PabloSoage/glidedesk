@@ -72,6 +72,11 @@ pub enum Input {
     Files(Vec<std::path::PathBuf>),
     /// Files for the server's downloads folder (native protocol, servers from version 7).
     SendFiles(Vec<std::path::PathBuf>),
+    /// Turns the microphone on or off (native protocol, servers from version 7). Record only
+    /// once [`crate::VideoSink::microphone`] says so.
+    Microphone(bool),
+    /// Sound of the microphone: some milliseconds of PCM 48 kHz mono S16LE.
+    Voice(Vec<u8>),
 }
 
 /// NLA with NTLM does not need network access beyond the RDP connection.
@@ -326,7 +331,7 @@ fn operations(ev: Input) -> Vec<Operation> {
         } else {
             Operation::UnicodeKeyReleased(ch)
         }],
-        Input::Resize { .. } | Input::Disconnect | Input::Clipboard(_) | Input::Content(_) | Input::Files(_) | Input::SendFiles(_) => {
+        Input::Resize { .. } | Input::Disconnect | Input::Clipboard(_) | Input::Content(_) | Input::Files(_) | Input::SendFiles(_) | Input::Microphone(_) | Input::Voice(_) => {
             Vec::new()
         }
     }

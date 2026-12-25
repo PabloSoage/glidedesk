@@ -73,6 +73,9 @@ struct Args {
     /// stderr.
     #[arg(long, value_name = "FILE")]
     copy_picture: Option<std::path::PathBuf>,
+    /// With --native: a 440 Hz tone as the microphone.
+    #[arg(long)]
+    tone: bool,
 }
 
 /// The video of one monitor other than monitor 0.
@@ -230,6 +233,23 @@ async fn main() -> Result<()> {
             png: Some(std::fs::read(p)?),
             ..Default::default()
         }));
+    }
+    if a.tone {
+        let _ = tx.send(Input::Microphone(true));
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_millis(10));
+            for n in 0u32.. {
+                every.tick().await;
+                let pcm = (n * 480..(n + 1) * 480).flat_map(|i| {
+                    let t = f64::from(i) / 48_000.0;
+                    ((t * 440.0 * std::f64::consts::TAU).sin() * 16_000.0) as i16
+                }.to_le_bytes());
+                if tx.send(Input::Voice(pcm.collect())).is_err() {
+                    break;
+                }
+            }
+        });
     }
     let start = Instant::now();
     let total = Duration::from_secs(a.seconds);

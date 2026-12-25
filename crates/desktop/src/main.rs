@@ -14,6 +14,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod audio;
+mod mic;
 mod clip;
 mod decode;
 mod keymap;
@@ -101,6 +102,10 @@ struct Args {
     /// Do not share the clipboard.
     #[arg(long)]
     no_clipboard: bool,
+    /// Start with this computer's microphone on in the session (native protocol, Linux
+    /// servers from version 7). Ctrl+Alt+M turns it on and off.
+    #[arg(long)]
+    microphone: bool,
     /// Open this app of the server (a name from its apps.conf) instead of the desktop; the
     /// session ends when the app does. Native protocol only.
     #[arg(long)]
@@ -228,6 +233,9 @@ fn apply_profile(args: &mut Args, prof: profile::Profile) -> Result<()> {
     if let Some(c) = prof.clipboard {
         args.no_clipboard = !c;
     }
+    if let Some(m) = prof.microphone {
+        args.microphone = m;
+    }
     if let Some(app) = prof.app.filter(|a| !a.is_empty()) {
         args.app = Some(app);
     }
@@ -318,6 +326,9 @@ struct App {
     /// Files dropped on the window, to send.
     dropped: Vec<std::path::PathBuf>,
     _audio: Option<cpal::Stream>,
+    /// The microphone: whether the user wants it on, and the recording while it is.
+    mic_wanted: bool,
+    mic: Option<cpal::Stream>,
     runtime: tokio::runtime::Runtime,
     stats: (u32, Duration, Instant),
     /// The user closed the window: the session's end is no error.
@@ -543,6 +554,9 @@ impl App {
                 .ok();
         }
         self.input = Some(tx);
+        if self.args.microphone && !self.args.rdp {
+            self.toggle_microphone();
+        }
         let a = self.args.clone();
         self.forwards = Forwards::of(a.local.iter().chain(&a.remote).cloned());
         let forwards = self.forwards.clone();
@@ -627,6 +641,46 @@ impl App {
                 Err(e) => format!("{e:#}"),
             }));
         });
+    }
+
+    fn toggle_microphone(&mut self) {
+        if self.args.rdp {
+            self.show_notice("The microphone needs the glidedesk protocol, not RDP".into());
+            return;
+        }
+        self.mic_wanted = !self.mic_wanted;
+        self.send(Input::Microphone(self.mic_wanted));
+    }
+
+    /// The server takes the microphone, or no longer.
+    fn set_microphone(&mut self, on: bool) {
+        let was_on = self.mic.take().is_some();
+        if on && let Some(tx) = self.input.clone() {
+            let started = mic::start(move |pcm| {
+                let _ = tx.send(Input::Voice(pcm));
+            });
+            match started {
+                Ok(s) => {
+                    self.mic = Some(s);
+                    self.show_notice("Microphone on".into());
+                }
+                Err(e) => {
+                    warn!(error = format!("{e:#}"), "No microphone");
+                    self.show_notice(format!("No microphone: {e:#}"));
+                    self.send(Input::Microphone(false));
+                }
+            }
+        } else if was_on {
+            // (If the server refused, the reason came as a notice.)
+            self.show_notice("Microphone off".into());
+        }
+        self.mic_wanted = self.mic.is_some();
+    }
+
+    /// Some seconds in the title bar.
+    fn show_notice(&mut self, text: String) {
+        self.notice = Some((text, Instant::now() + NOTICE_TIME));
+        self.set_title();
     }
 
     /// In the title bar: visible in a window, and in the task bar when full screen. The log
@@ -846,9 +900,10 @@ impl ApplicationHandler<Event> for App {
                 self.set_title();
             }
             Event::Notice(text) => {
-                self.notice = Some((text, Instant::now() + NOTICE_TIME));
-                self.set_title();
+                self.show_notice(text);
             }
+            Event::ToggleMicrophone => self.toggle_microphone(),
+            Event::Microphone(on) => self.set_microphone(on),
             Event::Ended(reason) => {
                 if reason.contains("wrong user name or password")
                     && let Some(h) = &self.args.host
@@ -1056,11 +1111,18 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
-                // Ctrl+Alt+P is ours: the keys held so far are released in the session.
+                // Ctrl+Alt+P and M are ours: the keys held so far are released in the session.
                 let held = |code: u8| self.pressed.iter().any(|&(c, _)| c == code);
                 if pressed && event.physical_key == KeyCode::KeyP && held(0x1d) && held(0x38) {
                     self.release_all();
                     self.show_ports(el);
+                    return;
+                }
+                if pressed && event.physical_key == KeyCode::KeyM && held(0x1d) && held(0x38) {
+                    self.release_all();
+                    if !event.repeat {
+                        self.toggle_microphone();
+                    }
                     return;
                 }
                 if let PhysicalKey::Code(code) = event.physical_key
@@ -1211,6 +1273,8 @@ fn main() -> Result<()> {
         notice: None,
         dropped: Vec::new(),
         _audio: None,
+        mic_wanted: false,
+        mic: None,
         runtime: tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

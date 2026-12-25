@@ -49,6 +49,7 @@ mod vaimport;
 #[cfg(feature = "vulkan-video")]
 mod vkenc;
 mod userfiles;
+mod voice;
 #[cfg(feature = "web")]
 mod web;
 #[cfg(target_os = "windows")]
