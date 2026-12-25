@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
+use glidedesk_proto::files::Purpose;
 use glidedesk_proto::limit::LOGIN_TIME;
 use glidedesk_tunnel::forward::Forwards;
 use glidedesk_tunnel::mux::{Mux, Side};
 use glidedesk_tunnel::usb::Shares;
-use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, VideoMsg, fec, files, link};
+use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, VideoMsg, clip, fec, files, link};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -70,6 +71,8 @@ pub struct NativeOptions {
     pub forwards: Forwards,
     /// USB devices of this side to plug into the server; more can be added at any time.
     pub usb: Shares,
+    /// Where the files that the server sends go (`None`: it cannot send any).
+    pub downloads: Option<std::path::PathBuf>,
 }
 
 /// Accepts the server's self-signed certificate if [`Trust`](crate::trust::Trust) does, and
@@ -160,8 +163,8 @@ fn input_event(i: Input) -> Option<ClientMsg> {
             height: height.min(u32::from(u16::MAX)) as u16,
         },
         Input::Clipboard(text) => ClientMsg::Clipboard(text),
-        // Files are handled by the session loop (they need an offer kept for reads).
-        Input::Disconnect | Input::Files(_) => return None,
+        // The last three are handled by the session loop.
+        Input::Disconnect | Input::Files(_) | Input::Content(_) | Input::SendFiles(_) => return None,
     })
 }
 
@@ -743,9 +746,10 @@ async fn session(
     let mut filter = link::QualityFilter::default();
     let mut shown: Option<String> = None;
     // Files: ours as offered to the server, and the server's being fetched.
-    let mut offered: Option<(u32, Arc<files::Offer>)> = None;
-    let mut next_offer = 0u32;
-    let mut download: Option<files::Download> = None;
+    let mut offers = files::Offers::default();
+    let mut downloads = files::Downloads::default();
+    let mut copied = clip::Assembly::default();
+    let mut copies = 0u32;
     let result = loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -811,7 +815,14 @@ async fn session(
                     debug!(rtt_us = us, "Pong");
                     rtt = Some(Duration::from_micros(us));
                 }
-                Ok(ServerMsg::Clipboard(text)) => sink.lock().unwrap().clipboard(&text),
+                Ok(ServerMsg::Clipboard(text)) => {
+                    sink.lock().unwrap().content(clip::Content::text(text));
+                }
+                Ok(ServerMsg::Clip(part)) => {
+                    if let Some(c) = copied.push(part) {
+                        sink.lock().unwrap().content(c);
+                    }
+                }
                 Ok(ServerMsg::Denied(reason)) => break Err(anyhow::anyhow!(reason)),
                 Ok(ServerMsg::Apps(names)) => {
                     info!(?names, "Apps on the server");
@@ -819,50 +830,34 @@ async fn session(
                 }
                 Ok(ServerMsg::AppStarted(name)) => info!(name, "App open"),
                 Ok(ServerMsg::Files { id, entries }) => {
-                    download = None;
-                    let bytes = files::total(&entries);
-                    if bytes > FILES_LIMIT {
-                        warn!(bytes, "The server's copied files are too large to fetch");
-                        continue;
-                    }
-                    match files::new_folder(&files_cache()).and_then(|dir| files::Download::new(&dir, id, entries)) {
-                        Ok(d) => {
-                            info!(bytes, "Fetching the server's copied files");
-                            download = Some(d);
-                            step_download(&mut download, &ctl_tx, sink);
-                        }
-                        Err(e) => warn!(%e, "Cannot take the server's files"),
-                    }
+                    let step = downloads.start(Purpose::Paste, id, entries, &files_cache());
+                    after(step, &ctl_tx, sink);
                 }
-                Ok(ServerMsg::FileData(data)) => {
-                    let Some(d) = download.as_mut().filter(|d| d.id == data.id) else { continue };
-                    let r = match &data.error {
-                        Some(e) => Err(std::io::Error::other(e.clone())),
-                        None => d.on_data(data.index, data.offset, &data.data),
-                    };
-                    match r {
-                        Ok(()) => step_download(&mut download, &ctl_tx, sink),
-                        Err(e) => {
-                            warn!(%e, "Fetching the server's files failed");
-                            download = None;
-                        }
+                Ok(ServerMsg::Send { id, entries }) => match &opts.downloads {
+                    Some(dir) => {
+                        info!(bytes = files::total(&entries), "The server sends files");
+                        after(downloads.start(Purpose::Keep, id, entries, dir), &ctl_tx, sink);
                     }
+                    None => {
+                        let error = Some("this client takes no files".to_owned());
+                        let _ = ctl_tx.send(ClientMsg::Received { id, error });
+                    }
+                },
+                Ok(ServerMsg::FileData(data)) => after(downloads.on_data(&data), &ctl_tx, sink),
+                Ok(ServerMsg::Received { id, error }) => {
+                    offers.remove(id);
+                    let note = match error {
+                        None => "Files sent".to_owned(),
+                        Some(e) => format!("Files not sent: {e}"),
+                    };
+                    info!("{note}");
+                    sink.lock().unwrap().notice(&note);
                 }
                 Ok(ServerMsg::FileRead(r)) => {
-                    let offer = offered.as_ref().filter(|(id, _)| *id == r.id).map(|(_, o)| Arc::clone(o));
+                    let offer = offers.get(r.id);
                     let ctl = ctl_tx.clone();
                     tokio::task::spawn_blocking(move || {
-                        let result = match offer {
-                            Some(o) => o.read(r.index, r.offset, r.len),
-                            None => Err(std::io::Error::other("the files are no longer copied")),
-                        };
-                        let (data, error) = match result {
-                            Ok(d) => (d, None),
-                            Err(e) => (Vec::new(), Some(e.to_string())),
-                        };
-                        let _ = ctl.send(ClientMsg::FileData(glidedesk_proto::FileData {
-                            id: r.id, index: r.index, offset: r.offset, data, error,
-                        }));
+                        let _ = ctl.send(ClientMsg::FileData(files::answer(offer.as_deref(), &r)));
                     });
                 }
                 Ok(ServerMsg::AppExited { name, reason }) if opts.app.as_deref() == Some(name.as_str()) => {
@@ -885,23 +880,52 @@ async fn session(
                 }
             }
             i = input.recv() => match i {
-                Some(Input::Files(paths)) => {
-                    if version < 4 {
-                        debug!("This server takes no files on the clipboard");
+                Some(Input::Content(c)) => {
+                    if version >= 7 && !c.is_plain() {
+                        copies = copies.wrapping_add(1);
+                        match c.into_parts(copies) {
+                            Some(parts) => parts.for_each(|p| {
+                                let _ = ctl_tx.send(ClientMsg::Clip(p));
+                            }),
+                            None => warn!("What was copied is too large to send"),
+                        }
+                    } else if let Some(text) = c.text {
+                        let _ = ctl_tx.send(ClientMsg::Clipboard(text));
+                    }
+                }
+                Some(i @ (Input::Files(_) | Input::SendFiles(_))) => {
+                    let (paths, purpose, since) = match i {
+                        Input::SendFiles(p) => (p, Purpose::Keep, 7),
+                        Input::Files(p) => (p, Purpose::Paste, 4),
+                        _ => unreachable!(),
+                    };
+                    if version < since {
+                        if purpose == Purpose::Keep {
+                            sink.lock().unwrap().notice("This server is too old to take files");
+                        }
                         continue;
                     }
                     let offer = match tokio::task::spawn_blocking(move || files::Offer::new(&paths)).await {
                         Ok(Ok(o)) => o,
-                        Ok(Err(e)) => { warn!(%e, "Cannot offer the copied files"); continue }
+                        Ok(Err(e)) => {
+                            warn!(%e, "Cannot offer the files");
+                            if purpose == Purpose::Keep {
+                                sink.lock().unwrap().notice(&format!("Files not sent: {e}"));
+                            }
+                            continue;
+                        }
                         Err(_) => continue,
                     };
-                    next_offer = next_offer.wrapping_add(1);
-                    let msg = ClientMsg::Files { id: next_offer, entries: offer.entries.clone() };
-                    debug!(files = offer.entries.len(), bytes = offer.bytes(), "Offering copied files");
-                    offered = Some((next_offer, Arc::new(offer)));
-                    if let Err(e) = glidedesk_proto::write_msg(&mut wr, &msg).await {
-                        break Err(e.into());
-                    }
+                    let entries = offer.entries.clone();
+                    debug!(files = entries.len(), bytes = offer.bytes(), ?purpose, "Offering files");
+                    let id = offers.add(purpose, offer);
+                    let _ = ctl_tx.send(match purpose {
+                        Purpose::Paste => ClientMsg::Files { id, entries },
+                        Purpose::Keep => {
+                            sink.lock().unwrap().notice("Sending files");
+                            ClientMsg::Send { id, entries }
+                        }
+                    });
                 }
                 other => match other.and_then(input_event) {
                     Some(m) => {
@@ -924,41 +948,47 @@ async fn session(
     result.map(|()| fingerprint)
 }
 
-/// Copies larger than this are not fetched.
-const FILES_LIMIT: u64 = 4 << 30;
-
 /// Where the server's copied files are fetched to (one fresh folder per copy).
 fn files_cache() -> std::path::PathBuf {
     std::env::temp_dir().join("glidedesk-clipboard")
 }
 
-/// Asks the server for the next range of its files; once they have all arrived, hands them
-/// to the platform's clipboard.
-fn step_download(
-    download: &mut Option<files::Download>,
-    ctl: &mpsc::UnboundedSender<ClientMsg>,
-    sink: &SharedSink,
-) {
-    let Some(d) = download.as_mut() else { return };
-    match d.next_request() {
-        Ok(Some((index, offset, len))) => {
-            let _ = ctl.send(ClientMsg::FileRead(glidedesk_proto::FileRead {
-                id: d.id,
-                index,
-                offset,
-                len,
-            }));
+/// A picture copied in the session as a file, for platforms where apps want one.
+pub fn save_picture(png: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let path = files::new_folder(&files_cache())?.join("picture.png");
+    std::fs::write(&path, png)?;
+    Ok(path)
+}
+
+/// Goes on with a transfer from the server: asks for the next range of its files, or hands
+/// them over once they have all arrived.
+fn after(step: files::Step, ctl: &mpsc::UnboundedSender<ClientMsg>, sink: &SharedSink) {
+    match step {
+        files::Step::Read(r) => {
+            let _ = ctl.send(ClientMsg::FileRead(r));
         }
-        Ok(None) if d.done() => {
-            info!(bytes = d.bytes, "The server's files are here");
-            sink.lock().unwrap().files(d.top_paths());
-            *download = None;
+        files::Step::Done {
+            id,
+            purpose,
+            paths,
+            bytes,
+        } => {
+            info!(bytes, ?purpose, "The server's files are here");
+            if purpose == Purpose::Paste {
+                sink.lock().unwrap().files(paths);
+            } else {
+                sink.lock().unwrap().received(paths);
+                let _ = ctl.send(ClientMsg::Received { id, error: None });
+            }
         }
-        Ok(None) => {}
-        Err(e) => {
-            warn!(%e, "Fetching the server's files failed");
-            *download = None;
+        files::Step::Failed { id, purpose, error } => {
+            warn!(%error, "Fetching the server's files failed");
+            if purpose == Purpose::Keep {
+                let error = Some(error.to_string());
+                let _ = ctl.send(ClientMsg::Received { id, error });
+            }
         }
+        files::Step::Nothing => {}
     }
 }
 

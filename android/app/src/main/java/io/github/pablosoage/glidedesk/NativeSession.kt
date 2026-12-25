@@ -3,7 +3,7 @@ package io.github.pablosoage.glidedesk
 import android.view.Surface
 
 /** One remote desktop session, backed by the Rust core (crates/android). */
-class NativeSession private constructor(private var handle: Long) {
+class NativeSession private constructor(private var handle: Long, val lowLatency: Boolean) {
 
     enum class State { CONNECTING, CONNECTED, ENDED, FAILED }
 
@@ -23,8 +23,8 @@ class NativeSession private constructor(private var handle: Long) {
     /** A short line about a poor link (low-latency mode), or null when it is good. */
     val warning: String? get() = if (handle == 0L) null else nativeWarning(handle)
 
-    /** Text copied in the session since the last call (low-latency mode), or null. */
-    fun takeClipboard(): String? = if (handle == 0L) null else nativeTakeClipboard(handle)
+    /** Text copied in the session since the last call, and its HTML if it has any (low-latency mode); or null. */
+    fun takeClipboard(): Array<String>? = if (handle == 0L) null else nativeTakeClipboard(handle)
 
     /** Files copied in the session and fetched into the app's cache since the last call, or null. */
     fun takeFiles(): Array<String>? = if (handle == 0L) null else nativeTakeFiles(handle)
@@ -33,10 +33,30 @@ class NativeSession private constructor(private var handle: Long) {
     val apps: List<String> get() = if (handle == 0L) emptyList() else nativeApps(handle)?.toList() ?: emptyList()
 
     /** Text copied on the phone. */
-    fun clipboard(text: String) { if (handle != 0L) nativeClipboard(handle, text) }
+    fun clipboard(text: String, html: String) { if (handle != 0L) nativeClipboard(handle, text, html) }
 
     /** Files copied on the phone (paths of copies in the app's cache). */
     fun files(paths: Array<String>) { if (handle != 0L) nativeFiles(handle, paths) }
+
+    /** Files for the server's downloads folder: paths in the app's cache. */
+    fun sendFiles(paths: Array<String>) { if (handle != 0L) nativeSendFiles(handle, paths) }
+
+    /** Files the server sent since the last call (in the cache, see [Files.keep]), or null. */
+    fun takeReceived(): Array<String>? = if (handle == 0L) null else nativeTakeReceived(handle)
+
+    /** Something to tell the user, such as how sending files went, or null. */
+    fun takeNotice(): String? = if (handle == 0L) null else nativeTakeNotice(handle)
+
+    /** Plugs a USB device of the phone into the server; its connection can be closed afterwards. */
+    fun usbAdd(id: String, name: String, fd: Int) { if (handle != 0L) nativeUsbAdd(handle, id, name, fd) }
+
+    /** Gives a USB device back to the phone. */
+    fun usbRemove(id: String) { if (handle != 0L) nativeUsbRemove(handle, id) }
+
+    /** The USB devices added: what is wrong with each, by its id (empty: it is in the server). */
+    val usb: Map<String, String>
+        get() = if (handle == 0L) emptyMap()
+        else nativeUsbList(handle).orEmpty().toList().chunked(2).associate { it[0] to it[1] }
 
     fun setSurface(surface: Surface?) = nativeSetSurface(handle, surface)
     fun mouseMove(x: Int, y: Int) = nativeMouseMove(handle, x, y)
@@ -72,7 +92,7 @@ class NativeSession private constructor(private var handle: Long) {
             lowLatency: Boolean, refresh: Int, app: String = "", fingerprint: String = "", forwards: String = "",
         ): NativeSession? {
             val h = nativeConnect(host, port, user, password, width, height, lowLatency, refresh, app, fingerprint, forwards)
-            return if (h == 0L) null else NativeSession(h)
+            return if (h == 0L) null else NativeSession(h, lowLatency)
         }
 
         @JvmStatic private external fun nativeConnect(
@@ -88,12 +108,18 @@ class NativeSession private constructor(private var handle: Long) {
         @JvmStatic private external fun nativeResize(handle: Long, width: Int, height: Int)
         @JvmStatic private external fun nativeState(handle: Long): Int
         @JvmStatic private external fun nativeError(handle: Long): String?
+        @JvmStatic private external fun nativeSendFiles(handle: Long, paths: Array<String>)
+        @JvmStatic private external fun nativeTakeReceived(handle: Long): Array<String>?
+        @JvmStatic private external fun nativeTakeNotice(handle: Long): String?
+        @JvmStatic private external fun nativeUsbAdd(handle: Long, id: String, name: String, fd: Int)
+        @JvmStatic private external fun nativeUsbRemove(handle: Long, id: String)
+        @JvmStatic private external fun nativeUsbList(handle: Long): Array<String>?
         @JvmStatic private external fun nativeUntrusted(handle: Long): String?
         @JvmStatic private external fun nativeWarning(handle: Long): String?
-        @JvmStatic private external fun nativeTakeClipboard(handle: Long): String?
+        @JvmStatic private external fun nativeTakeClipboard(handle: Long): Array<String>?
         @JvmStatic private external fun nativeTakeFiles(handle: Long): Array<String>?
         @JvmStatic private external fun nativeApps(handle: Long): Array<String>?
-        @JvmStatic private external fun nativeClipboard(handle: Long, text: String)
+        @JvmStatic private external fun nativeClipboard(handle: Long, text: String, html: String)
         @JvmStatic private external fun nativeFiles(handle: Long, paths: Array<String>)
         @JvmStatic private external fun nativeClose(handle: Long)
     }

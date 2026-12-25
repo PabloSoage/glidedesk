@@ -1,5 +1,5 @@
-//! Files on the clipboard, over the native protocol (version 4), the same in both
-//! directions.
+//! Files over the native protocol, the same in both directions: on the clipboard (version 4)
+//! and sent on purpose (version 7).
 //!
 //! - The side that copied files sends their list ([`crate::FileEntry`]: folders walked,
 //!   paths relative to the copied items, `/`-separated) as `Files` with a fresh id.
@@ -10,8 +10,9 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use crate::FileEntry;
+use crate::{FileData, FileEntry, FileRead};
 
 /// Bytes per read: small enough that input queued behind one is not noticeably late.
 pub const CHUNK: u32 = 256 << 10;
@@ -241,6 +242,11 @@ impl Download {
         Ok(())
     }
 
+    /// Removes what has arrived.
+    fn discard(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
     /// The copied items themselves (the top level of the list), in order.
     pub fn top_paths(&self) -> Vec<PathBuf> {
         let mut seen: Vec<&str> = Vec::new();
@@ -254,12 +260,306 @@ impl Download {
     }
 }
 
-/// A fresh folder under `base` for one paste: `glidedesk-<seconds>-<n>`.
+/// Copies nobody will paste any more.
+const OLD: u64 = 24 * 3600;
+
+/// Removes from `base` the folders of [`new_folder`] older than a day.
+fn prune(base: &Path, now: u64) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let stamp = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("glidedesk-")?.split_once('-'))
+            .and_then(|(secs, _)| secs.parse::<u64>().ok());
+        if stamp.is_some_and(|t| t.saturating_add(OLD) < now) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// The user's downloads folder.
+#[cfg(not(any(windows, target_os = "android")))]
+pub fn downloads() -> Option<PathBuf> {
+    let home = std::env::home_dir()?;
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("user-dirs.dirs");
+    // XDG_DOWNLOAD_DIR="$HOME/Descargas"
+    let named = std::fs::read_to_string(config).ok().and_then(|t| {
+        let line = t.lines().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))?;
+        let dir = line.trim_matches('"');
+        Some(match dir.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(dir),
+        })
+    });
+    let dir = named.filter(|d| d.is_absolute()).unwrap_or_else(|| home.join("Downloads"));
+    Some(if dir.is_dir() { dir } else { home })
+}
+
+/// What files are moved for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Copied on the other side (`Files`): kept aside until they are pasted. A new copy
+    /// replaces the one before.
+    Paste,
+    /// Sent to the other side (`Send`): they go to its downloads folder.
+    Keep,
+}
+
+/// Copies larger than this are not fetched, as they are fetched whether pasted or not.
+pub const PASTE_LIMIT: u64 = 4 << 30;
+/// Files sent on purpose, all together.
+pub const KEEP_LIMIT: u64 = 256 << 30;
+/// Lists of sent files under way at a time, each way.
+const MAX_KEEPS: usize = 16;
+
+/// Our files the other side may read.
+#[derive(Debug, Default)]
+pub struct Offers {
+    last_id: u32,
+    list: Vec<(u32, Purpose, Arc<Offer>)>,
+}
+
+impl Offers {
+    /// Offers these under the id returned.
+    pub fn add(&mut self, purpose: Purpose, offer: Offer) -> u32 {
+        self.last_id = self.last_id.wrapping_add(1);
+        match purpose {
+            Purpose::Paste => self.list.retain(|(_, p, _)| *p != Purpose::Paste),
+            Purpose::Keep => {
+                let keeps = self.list.iter().filter(|(_, p, _)| *p == Purpose::Keep);
+                if keeps.count() >= MAX_KEEPS
+                    && let Some(i) = self.list.iter().position(|(_, p, _)| *p == Purpose::Keep)
+                {
+                    self.list.remove(i);
+                }
+            }
+        }
+        self.list.push((self.last_id, purpose, Arc::new(offer)));
+        self.last_id
+    }
+
+    pub fn get(&self, id: u32) -> Option<Arc<Offer>> {
+        let found = self.list.iter().find(|(i, ..)| *i == id);
+        found.map(|(.., o)| Arc::clone(o))
+    }
+
+    /// The other side has them, or does not want them.
+    pub fn remove(&mut self, id: u32) {
+        self.list.retain(|(i, ..)| *i != id);
+    }
+}
+
+/// The answer to a read of one of our files.
+pub fn answer(offer: Option<&Offer>, r: &FileRead) -> FileData {
+    let result = match offer {
+        Some(o) => o.read(r.index, r.offset, r.len),
+        None => Err(io::Error::other("the files are no longer offered")),
+    };
+    let (data, error) = match result {
+        Ok(d) => (d, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    FileData {
+        id: r.id,
+        index: r.index,
+        offset: r.offset,
+        data,
+        error,
+    }
+}
+
+/// What comes next in a transfer.
+#[derive(Debug)]
+pub enum Step {
+    /// Ask for this.
+    Read(FileRead),
+    /// All here, at these paths (the items themselves, not what is in them).
+    Done { id: u32, purpose: Purpose, paths: Vec<PathBuf>, bytes: u64 },
+    /// It ended here; nothing of it is left on the disk.
+    Failed { id: u32, purpose: Purpose, error: io::Error },
+    /// An answer to something given up.
+    Nothing,
+}
+
+/// The other side's files on their way here.
+#[derive(Debug, Default)]
+pub struct Downloads {
+    list: Vec<Incoming>,
+}
+
+#[derive(Debug)]
+struct Incoming {
+    purpose: Purpose,
+    /// Where files to keep end up; until they are complete they are in a folder inside.
+    base: PathBuf,
+    files: Download,
+}
+
+impl Downloads {
+    /// Starts fetching a list into a fresh folder in `base`.
+    pub fn start(
+        &mut self,
+        purpose: Purpose,
+        id: u32,
+        entries: Vec<FileEntry>,
+        base: &Path,
+    ) -> Step {
+        let limit = match purpose {
+            Purpose::Paste => {
+                self.list.retain(|d| d.purpose != Purpose::Paste);
+                PASTE_LIMIT
+            }
+            Purpose::Keep => KEEP_LIMIT,
+        };
+        let failed = |error| Step::Failed { id, purpose, error };
+        let bytes = total(&entries);
+        if bytes > limit {
+            return failed(io::Error::other(format!("{bytes} bytes are too many")));
+        }
+        if self.list.len() > MAX_KEEPS || self.list.iter().any(|d| d.files.id == id) {
+            return failed(io::Error::other("too many transfers at a time"));
+        }
+        let files = new_folder(base).and_then(|dir| {
+            Download::new(&dir, id, entries).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+        });
+        match files {
+            Ok(files) => {
+                self.list.push(Incoming {
+                    purpose,
+                    base: base.to_owned(),
+                    files,
+                });
+                self.step(self.list.len() - 1)
+            }
+            Err(e) => failed(e),
+        }
+    }
+
+    /// The answer to a read.
+    pub fn on_data(&mut self, d: &FileData) -> Step {
+        let Some(i) = self.list.iter().position(|x| x.files.id == d.id) else {
+            return Step::Nothing;
+        };
+        let r = match &d.error {
+            Some(e) => Err(io::Error::other(e.clone())),
+            None => self.list[i].files.on_data(d.index, d.offset, &d.data),
+        };
+        match r {
+            Ok(()) => self.step(i),
+            Err(e) => self.fail(i, e),
+        }
+    }
+
+    fn step(&mut self, i: usize) -> Step {
+        let id = self.list[i].files.id;
+        match self.list[i].files.next_request() {
+            Ok(Some((index, offset, len))) => Step::Read(FileRead {
+                id,
+                index,
+                offset,
+                len,
+            }),
+            Ok(None) if self.list[i].files.done() => {
+                let d = &self.list[i];
+                let paths = match d.purpose {
+                    Purpose::Paste => Ok(d.files.top_paths()),
+                    Purpose::Keep => settle(&d.files, &d.base),
+                };
+                match paths {
+                    Ok(paths) => {
+                        let d = self.list.remove(i);
+                        Step::Done {
+                            id,
+                            purpose: d.purpose,
+                            paths,
+                            bytes: d.files.bytes,
+                        }
+                    }
+                    Err(e) => self.fail(i, e),
+                }
+            }
+            Ok(None) => Step::Nothing,
+            Err(e) => self.fail(i, e),
+        }
+    }
+
+    fn fail(&mut self, i: usize, error: io::Error) -> Step {
+        let d = self.list.remove(i);
+        d.files.discard();
+        Step::Failed {
+            id: d.files.id,
+            purpose: d.purpose,
+            error,
+        }
+    }
+}
+
+impl Drop for Downloads {
+    /// The connection ended: what was half done is of no use.
+    fn drop(&mut self) {
+        for d in &self.list {
+            d.files.discard();
+        }
+    }
+}
+
+/// Moves a complete download from its own folder to `base`, under names free there.
+fn settle(d: &Download, base: &Path) -> io::Result<Vec<PathBuf>> {
+    #[cfg(windows)]
+    for e in d.entries.iter().filter(|e| !e.dir) {
+        mark_downloaded(&safe_join(&d.dir, &e.path)?);
+    }
+    let mut moved = Vec::new();
+    for from in d.top_paths() {
+        let to = free_name(base, &from)?;
+        std::fs::rename(&from, &to)?;
+        moved.push(to);
+    }
+    let _ = std::fs::remove_dir(&d.dir);
+    Ok(moved)
+}
+
+/// `name.txt`, or `name (1).txt` if there is one.
+fn free_name(base: &Path, item: &Path) -> io::Result<PathBuf> {
+    let part = |p: Option<&std::ffi::OsStr>| p.map(|s| s.to_string_lossy().into_owned());
+    let name = part(item.file_name()).ok_or_else(|| io::Error::other("a file with no name"))?;
+    let (stem, ext) = match (part(item.file_stem()), part(item.extension())) {
+        (Some(s), Some(e)) if !item.is_dir() => (s, format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    (0..10_000)
+        .map(|n| match n {
+            0 => base.join(&name),
+            n => base.join(format!("{stem} ({n}){ext}")),
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .ok_or_else(|| io::Error::other("no free name"))
+}
+
+/// Tells Windows that a file comes from another computer, as browsers do: it then warns
+/// before running it.
+#[cfg(windows)]
+fn mark_downloaded(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    // Not every file system has streams.
+    let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+/// A fresh folder under `base` for one transfer: `glidedesk-<seconds>-<n>`.
 pub fn new_folder(base: &Path) -> io::Result<PathBuf> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    prune(base, secs);
     for n in 0..1000 {
         let dir = base.join(format!("glidedesk-{secs}-{n}"));
         match std::fs::create_dir(&dir) {
@@ -349,6 +649,60 @@ mod tests {
         assert_eq!(d.top_paths(), vec![dst.join("folder"), dst.join("one.txt")]);
         // An answer nobody asked for is refused.
         assert!(d.on_data(0, 0, b"x").is_err());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    fn fetch(downloads: &mut Downloads, offers: &Offers, mut step: Step) -> Step {
+        while let Step::Read(r) = &step {
+            step = downloads.on_data(&answer(offers.get(r.id).as_deref(), r));
+        }
+        step
+    }
+
+    #[test]
+    fn sent_files_get_free_names() {
+        let (src, dst) = (temp("send"), temp("kept"));
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        let (mut offers, mut downloads) = (Offers::default(), Downloads::default());
+        let offer = Offer::new(&[src.join("a.txt")]).unwrap();
+        let entries = offer.entries.clone();
+        let id = offers.add(Purpose::Keep, offer);
+        let first = downloads.start(Purpose::Keep, id, entries, &dst);
+        let Step::Done { paths, bytes, .. } = fetch(&mut downloads, &offers, first) else {
+            panic!("not done");
+        };
+        assert_eq!((paths, bytes), (vec![dst.join("a (1).txt")], 3));
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old");
+        // The folder it came through is gone.
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn a_failed_transfer_leaves_nothing() {
+        let (src, dst) = (temp("gone"), temp("partial"));
+        std::fs::write(src.join("a"), vec![7; CHUNK as usize + 1]).unwrap();
+        let (mut offers, mut downloads) = (Offers::default(), Downloads::default());
+        let offer = Offer::new(&[src.join("a")]).unwrap();
+        let entries = offer.entries.clone();
+        let id = offers.add(Purpose::Keep, offer);
+        let Step::Read(r) = downloads.start(Purpose::Keep, id, entries, &dst) else {
+            panic!("nothing to read");
+        };
+        assert!(matches!(
+            downloads.on_data(&answer(offers.get(id).as_deref(), &r)),
+            Step::Read(_)
+        ));
+        offers.remove(id);
+        let r = FileRead { offset: u64::from(CHUNK), ..r };
+        assert!(matches!(
+            downloads.on_data(&answer(offers.get(id).as_deref(), &r)),
+            Step::Failed { .. }
+        ));
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
     }

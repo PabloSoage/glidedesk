@@ -8,6 +8,8 @@
 //! Server ([`server`], `server_jni.rs`): the phone's own screen, encoded by MediaCodec in
 //! Kotlin, served over the native protocol.
 
+#[cfg(target_os = "android")]
+mod audio;
 pub mod server;
 #[cfg(target_os = "android")]
 mod server_jni;
@@ -20,7 +22,8 @@ mod android {
     use glidedesk_client::gfx::{SharedSink, VideoCodec, VideoSink};
     use glidedesk_client::session::{ConnectOptions, Input, run};
     use glidedesk_client::trust::Trust;
-    use glidedesk_tunnel::forward::Forwards;
+    use glidedesk_tunnel::forward::{Forwards, State};
+    use glidedesk_tunnel::usb::Shares;
     use jni::JNIEnv;
     use jni::objects::{JClass, JObject, JObjectArray, JString};
     use jni::sys::{jboolean, jint, jlong, jobjectArray, jstring};
@@ -135,7 +138,11 @@ mod android {
         warning: Option<String>,
         /// Copied in the session and not yet put on the phone's clipboard.
         clip_text: Option<String>,
+        clip_html: Option<String>,
         clip_files: Option<Vec<String>>,
+        /// Files sent from the session.
+        received: Vec<String>,
+        notice: Option<String>,
         /// The fingerprint of a server that is not the one trusted: ask the user.
         untrusted: Option<String>,
         /// The apps the server can open (native protocol).
@@ -147,10 +154,12 @@ mod android {
         input: mpsc::UnboundedSender<Input>,
         decoder: Arc<Mutex<Decoder>>,
         status: Arc<Mutex<Status>>,
+        usb: Shares,
     }
 
     /// Tracks the first frame to report "connected".
     struct Sink {
+        player: crate::audio::Player,
         decoder: Arc<Mutex<Decoder>>,
         status: Arc<Mutex<Status>>,
     }
@@ -163,15 +172,34 @@ mod android {
         fn frame(&mut self, h264: &[u8]) {
             self.decoder.lock().unwrap().frame(h264);
         }
+        fn audio(&mut self, pcm: &[u8]) {
+            self.player.push(pcm);
+        }
         fn link_warning(&mut self, warning: Option<&str>) {
             self.status.lock().unwrap().warning = warning.map(str::to_owned);
         }
-        fn clipboard(&mut self, text: &str) {
-            self.status.lock().unwrap().clip_text = Some(text.to_owned());
+        fn content(&mut self, c: glidedesk_client::Content) {
+            // A picture goes to other apps as a file does.
+            if let Some(png) = &c.png {
+                match glidedesk_client::native::save_picture(png) {
+                    Ok(path) => self.files(vec![path]),
+                    Err(e) => tracing::warn!(%e, "Could not keep the picture"),
+                }
+                return;
+            }
+            let mut s = self.status.lock().unwrap();
+            (s.clip_text, s.clip_html) = (c.text, c.html);
         }
         fn files(&mut self, paths: Vec<std::path::PathBuf>) {
             self.status.lock().unwrap().clip_files =
                 Some(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+        }
+        fn received(&mut self, paths: Vec<std::path::PathBuf>) {
+            let paths = paths.iter().map(|p| p.to_string_lossy().into_owned());
+            self.status.lock().unwrap().received.extend(paths);
+        }
+        fn notice(&mut self, text: &str) {
+            self.status.lock().unwrap().notice = Some(text.to_owned());
         }
         fn apps(&mut self, names: &[String]) {
             self.status.lock().unwrap().apps = names.to_vec();
@@ -250,7 +278,10 @@ mod android {
             frames: 0,
         }));
         let (tx, rx) = mpsc::unbounded_channel();
+        let usb = Shares::default();
+        let shares = usb.clone();
         let sink: SharedSink = Arc::new(Mutex::new(Sink {
+            player: Default::default(),
             decoder: Arc::clone(&decoder),
             status: Arc::clone(&status),
         }));
@@ -271,6 +302,9 @@ mod android {
                     app,
                     monitors: Vec::new(),
                     forwards,
+                    usb: shares,
+                    // Kotlin moves them to the phone's downloads.
+                    downloads: Some(std::env::temp_dir().join("received")),
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await
@@ -289,6 +323,7 @@ mod android {
             input: tx,
             decoder,
             status,
+            usb,
         })) as jlong
     }
 
@@ -486,19 +521,23 @@ mod android {
             .unwrap_or(std::ptr::null_mut())
     }
 
-    /// Text copied in the session since the last call, or null.
+    /// Text copied in the session since the last call, followed by its HTML if it has any; or
+    /// null.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeTakeClipboard(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _c: JClass,
         h: jlong,
-    ) -> jstring {
-        let Some(text) = session(h).and_then(|s| s.status.lock().unwrap().clip_text.take()) else {
-            return std::ptr::null_mut();
-        };
-        env.new_string(text)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
+    ) -> jobjectArray {
+        let taken = session(h).and_then(|s| {
+            let mut s = s.status.lock().unwrap();
+            let html = s.clip_html.take();
+            Some([s.clip_text.take()?].into_iter().chain(html).collect::<Vec<_>>())
+        });
+        match taken {
+            Some(t) => string_array(&mut env, &t),
+            None => std::ptr::null_mut(),
+        }
     }
 
     fn string_array(env: &mut JNIEnv, items: &[String]) -> jobjectArray {
@@ -544,16 +583,91 @@ mod android {
         string_array(&mut env, &apps)
     }
 
-    /// Text copied on the phone.
+    /// Plugs a USB device of the phone into the server. `fd`: of its `UsbDeviceConnection`,
+    /// which can be closed after this.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeUsbAdd(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        id: JString,
+        name: JString,
+        fd: jint,
+    ) {
+        use std::os::fd::BorrowedFd;
+        let (id, name) = (string(&mut env, &id), string(&mut env, &name));
+        // SAFETY: open for as long as this call.
+        let copy = (fd >= 0).then(|| unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned());
+        if let (Some(s), Some(Ok(fd))) = (session(h), copy) {
+            s.usb.add(&id, &name, fd);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeUsbRemove(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        id: JString,
+    ) {
+        let id = string(&mut env, &id);
+        if let Some(s) = session(h) {
+            s.usb.remove(&id);
+        }
+    }
+
+    /// The devices added, two texts each: its id, and what is wrong with it (empty: it is in
+    /// the server).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeUsbList(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+    ) -> jobjectArray {
+        let shares = session(h).map(|s| s.usb.list()).unwrap_or_default();
+        let list: Vec<String> = shares
+            .into_iter()
+            .flat_map(|s| {
+                let state = match s.state {
+                    State::Waiting => "connecting".to_owned(),
+                    State::Active => String::new(),
+                    State::Failed(why) => why,
+                };
+                [s.id, state]
+            })
+            .collect();
+        string_array(&mut env, &list)
+    }
+
+    /// Text copied on the phone, and its HTML (empty if it has none).
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeClipboard(
         mut env: JNIEnv,
         _c: JClass,
         h: jlong,
         text: JString,
+        html: JString,
     ) {
-        let text = string(&mut env, &text);
-        send(h, Input::Clipboard(text));
+        let text = Some(string(&mut env, &text));
+        let html = Some(string(&mut env, &html)).filter(|h| !h.is_empty());
+        send(
+            h,
+            Input::Content(glidedesk_client::Content {
+                text,
+                html,
+                png: None,
+            }),
+        );
+    }
+
+    fn paths(env: &mut JNIEnv, paths: &JObjectArray) -> Vec<std::path::PathBuf> {
+        let mut list = Vec::new();
+        for i in 0..env.get_array_length(paths).unwrap_or(0) {
+            if let Ok(o) = env.get_object_array_element(paths, i) {
+                list.push(string(env, &JString::from(o)).into());
+            }
+        }
+        list
     }
 
     /// Files copied on the phone, copied into the app's cache first (paths).
@@ -562,20 +676,55 @@ mod android {
         mut env: JNIEnv,
         _c: JClass,
         h: jlong,
-        paths: JObjectArray,
+        files: JObjectArray,
     ) {
-        let n = env.get_array_length(&paths).unwrap_or(0);
-        let mut list = Vec::new();
-        for i in 0..n {
-            let Ok(obj) = env.get_object_array_element(&paths, i) else {
-                continue;
-            };
-            let s = JString::from(obj);
-            list.push(std::path::PathBuf::from(string(&mut env, &s)));
-        }
+        let list = paths(&mut env, &files);
         if !list.is_empty() {
             send(h, Input::Files(list));
         }
+    }
+
+    /// Files for the server's downloads folder, from the app's cache too.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeSendFiles(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        files: JObjectArray,
+    ) {
+        let list = paths(&mut env, &files);
+        if !list.is_empty() {
+            send(h, Input::SendFiles(list));
+        }
+    }
+
+    /// Files the server sent since the last call, or null.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeTakeReceived(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+    ) -> jobjectArray {
+        let files = session(h)
+            .map(|s| std::mem::take(&mut s.status.lock().unwrap().received))
+            .unwrap_or_default();
+        if files.is_empty() {
+            return std::ptr::null_mut();
+        }
+        string_array(&mut env, &files)
+    }
+
+    /// Something to tell the user since the last call, or null.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeTakeNotice(
+        env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+    ) -> jstring {
+        let notice = session(h).and_then(|s| s.status.lock().unwrap().notice.take());
+        notice
+            .and_then(|n| env.new_string(n).ok())
+            .map_or(std::ptr::null_mut(), |s| s.into_raw())
     }
 
     #[unsafe(no_mangle)]

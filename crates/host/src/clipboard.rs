@@ -1,18 +1,17 @@
-//! Clipboard between the clients (RDP and native) and the GNOME session: text, and files with
-//! RDP clients (as `mstsc` does, see [`crate::filecopy`]).
+//! Clipboard between the clients (RDP and native) and the GNOME session: text
+//! (with its formatting), pictures, and files with RDP clients (as `mstsc` does, see [`crate::filecopy`]).
 //!
 //! IronRDP's CLIPRDR callbacks are synchronous; they post to a task that talks to Mutter's
 //! remote desktop clipboard API (`EnableClipboard`, `SetSelection`, `SelectionRead`,
 //! `SelectionWrite`, as gnome-remote-desktop does). Data is delay-rendered both ways: only
-//! the list of formats moves on copy, the text moves when someone pastes.
+//! the list of formats moves on copy, the data moves when someone pastes.
 //!
 //! - GNOME → client: `SelectionOwnerChanged` → format list to the client; the client's
-//!   data request → `SelectionRead` → `CF_UNICODETEXT`.
+//!   data request → `SelectionRead` → its format ([`crate::clipform`]).
 //! - Client → GNOME: the client's format list → `SetSelection`; a GNOME app pasting →
 //!   `SelectionTransfer` → data request to the client → `SelectionWrite`.
 //!
-//! Native clients get GNOME's text as soon as it is copied (read eagerly, it is small) and
-//! send theirs the same way; the bridge keeps it to answer pastes in GNOME.
+//! Native clients get what GNOME copies at once (read eagerly) and send theirs the same way; the bridge keeps it to answer pastes in GNOME.
 //!
 //! Files: copied in GNOME (`x-special/gnome-copied-files`, `text/uri-list`), they are offered
 //! to the RDP client, which reads them when it pastes. Copied on the RDP client, GNOME is told
@@ -32,10 +31,12 @@ use ironrdp_cliprdr::pdu::{
 };
 use ironrdp_core::IntoOwned as _;
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
-use tokio::sync::mpsc;
+use glidedesk_proto::clip::{Content, Form, MAX_CONTENT};
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 use zbus::{OwnedVariant as OwnedValue, Variant as Value};
 
+use crate::clipform;
 use crate::filecopy::{self, Download, Offer};
 use crate::mutter::{LiveRx, RemoteDesktopSessionProxy};
 
@@ -47,15 +48,17 @@ const TEXT_MIMES: &[&str] = &[
     "STRING",
     "TEXT",
 ];
+const HTML_MIME: &str = "text/html";
+const PNG_MIME: &str = "image/png";
 /// MIME types for files, as Nautilus offers them.
 const FILE_MIMES: &[&str] = &["x-special/gnome-copied-files", "text/uri-list"];
 
 #[derive(Debug)]
 enum FromClient {
-    /// The client copied; whether text is among its formats, and the id of its file list
-    /// format if it copied files.
+    /// The client copied; the forms it has it in with their format ids, and the id of its
+    /// file list format if it copied files.
     Copied {
-        text: bool,
+        forms: Vec<(Form, ClipboardFormatId)>,
         files: Option<ClipboardFormatId>,
     },
     /// The client's file list (answer to our paste of its file list format).
@@ -73,9 +76,9 @@ enum FromClient {
     /// The client wants our clipboard in this format.
     DataRequest(ClipboardFormatId),
     /// The client's answer to our paste request.
-    Data(Option<String>),
-    /// A native client copied this text.
-    NativeText(String),
+    Data(Option<Vec<u8>>),
+    /// A native client copied this.
+    Native(Content),
     /// A native client copied files, already fetched to these paths.
     NativeFiles(Vec<std::path::PathBuf>),
 }
@@ -84,17 +87,10 @@ enum FromClient {
 #[derive(Clone)]
 pub struct ClipboardHub {
     to_bridge: mpsc::UnboundedSender<FromClient>,
-    /// Text copied in GNOME.
-    pub from_session: tokio::sync::broadcast::Sender<String>,
+    /// What is copied in GNOME, other than files.
+    pub from_session: broadcast::Sender<Arc<Content>>,
     /// Files copied in GNOME (their paths).
-    pub files_from_session: tokio::sync::broadcast::Sender<Vec<std::path::PathBuf>>,
-}
-
-impl ClipboardHub {
-    /// A native client copied `text`.
-    pub fn set(&self, text: String) {
-        let _ = self.to_bridge.send(FromClient::NativeText(text));
-    }
+    pub files_from_session: broadcast::Sender<Vec<std::path::PathBuf>>,
 }
 
 type Events = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<ServerEvent>>>>;
@@ -102,8 +98,8 @@ type Events = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<ServerEvent>>>
 pub struct ClipboardFactory {
     events: Events,
     to_bridge: mpsc::UnboundedSender<FromClient>,
-    from_session: tokio::sync::broadcast::Sender<String>,
-    files_from_session: tokio::sync::broadcast::Sender<Vec<std::path::PathBuf>>,
+    from_session: broadcast::Sender<Arc<Content>>,
+    files_from_session: broadcast::Sender<Vec<std::path::PathBuf>>,
 }
 
 impl ClipboardFactory {
@@ -112,8 +108,8 @@ impl ClipboardFactory {
     pub fn spawn(mut live: LiveRx) -> Self {
         let events: Events = Arc::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let (from_session, _) = tokio::sync::broadcast::channel(4);
-        let (files_from_session, _) = tokio::sync::broadcast::channel(4);
+        let (from_session, _) = broadcast::channel(4);
+        let (files_from_session, _) = broadcast::channel(4);
         let (ev, to_native) = (Arc::clone(&events), from_session.clone());
         let files_to_native = files_from_session.clone();
         tokio::spawn(async move {
@@ -193,9 +189,7 @@ impl CliprdrBackend for Backend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        let text = available_formats
-            .iter()
-            .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT);
+        let forms = clipform::offered(available_formats);
         let files = available_formats
             .iter()
             .find(|f| {
@@ -203,7 +197,7 @@ impl CliprdrBackend for Backend {
                     .is_some_and(|n| n.value() == ClipboardFormatName::FILE_LIST.value())
             })
             .map(|f| f.id());
-        let _ = self.to_bridge.send(FromClient::Copied { text, files });
+        let _ = self.to_bridge.send(FromClient::Copied { forms, files });
     }
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
@@ -218,12 +212,8 @@ impl CliprdrBackend for Backend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let text = if response.is_error() {
-            None
-        } else {
-            response.to_unicode_string().ok()
-        };
-        let _ = self.to_bridge.send(FromClient::Data(text));
+        let data = (!response.is_error()).then(|| response.data().to_vec());
+        let _ = self.to_bridge.send(FromClient::Data(data));
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
@@ -267,8 +257,8 @@ async fn bridge(
     remote: RemoteDesktopSessionProxy<'static>,
     from_client: &mut mpsc::UnboundedReceiver<FromClient>,
     events: &Events,
-    to_native: &tokio::sync::broadcast::Sender<String>,
-    files_to_native: &tokio::sync::broadcast::Sender<Vec<std::path::PathBuf>>,
+    to_native: &broadcast::Sender<Arc<Content>>,
+    files_to_native: &broadcast::Sender<Vec<std::path::PathBuf>>,
 ) {
     if let Err(e) = remote.enable_clipboard(HashMap::new()).await {
         warn!(%e, "EnableClipboard failed; no clipboard");
@@ -282,12 +272,15 @@ async fn bridge(
         return std::future::pending().await;
     };
     info!("Clipboard enabled");
-    // GNOME pastes waiting for the client's text: Mutter serials.
-    let mut waiting: Vec<u32> = Vec::new();
-    // The MIME type GNOME's current clipboard offers text in.
-    let mut gnome_text_mime: Option<String> = None;
-    // Text a native client copied, to answer GNOME pastes without a round trip.
-    let mut native_text: Option<String> = None;
+    // What the RDP client copied: its forms, the GNOME pastes waiting for them (Mutter
+    // serials), and the one asked for (the client is asked for one at a time).
+    let mut client_forms: Vec<(Form, ClipboardFormatId)> = Vec::new();
+    let mut waiting: Vec<(u32, Form)> = Vec::new();
+    let mut asked: Option<Form> = None;
+    // The forms GNOME's current clipboard has, with their MIME types.
+    let mut gnome: Vec<(Form, String)> = Vec::new();
+    // What a native client copied, to answer GNOME pastes without a round trip.
+    let mut native: Option<Content> = None;
     // Files copied in GNOME, as offered to the client.
     let mut offer = Arc::new(Offer::default());
     // Files copied on the client: its file list format, the fetch under way, the paths once
@@ -314,7 +307,7 @@ async fn bridge(
                 if let Some(mime) = FILE_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m))
                     && let Some(list) = read_selection(&remote, mime).await
                 {
-                    let paths = filecopy::parse_uri_list(&list);
+                    let paths = filecopy::parse_uri_list(&String::from_utf8_lossy(&list));
                     if !paths.is_empty() && files_to_native.receiver_count() > 0 {
                         let _ = files_to_native.send(paths.clone());
                     }
@@ -324,8 +317,8 @@ async fn bridge(
                                 debug!(files = o.paths.len(), "Offering GNOME files to the client");
                                 send(events, ClipboardMessage::SendInitiateFileCopy(o.descriptors.clone()));
                                 offer = Arc::new(o);
-                                gnome_text_mime = None;
-                                native_text = None;
+                                gnome.clear();
+                                native = None;
                                 continue;
                             }
                             Ok(Err(e)) => warn!(error = format!("{e:#}"), "Cannot offer the copied files"),
@@ -333,24 +326,26 @@ async fn bridge(
                         }
                     }
                 }
-                gnome_text_mime = TEXT_MIMES.iter().find(|m| mimes.iter().any(|x| x == *m)).map(|m| m.to_string());
-                native_text = None;
-                if let Some(mime) = gnome_text_mime.clone()
-                    && to_native.receiver_count() > 0
-                    && let Some(t) = read_selection(&remote, &mime).await
-                {
-                    let _ = to_native.send(t);
+                gnome = forms_of(&mimes);
+                native = None;
+                if gnome.is_empty() {
+                    continue;
                 }
-                if gnome_text_mime.is_some() {
-                    debug!(mime = ?gnome_text_mime, "Offering GNOME text to the client");
-                    send(events, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]));
+                if to_native.receiver_count() > 0 {
+                    let c = read_content(&remote, &gnome).await;
+                    if !c.is_empty() {
+                        let _ = to_native.send(Arc::new(c));
+                    }
                 }
+                debug!(forms = ?gnome, "Offering GNOME's copy to the client");
+                let formats = clipform::offer(gnome.iter().map(|(f, _)| *f));
+                send(events, ClipboardMessage::SendInitiateCopy(formats));
             }
             Some(sig) = transfers.next() => {
                 let Ok(args) = sig.args() else { continue };
                 if FILE_MIMES.contains(&args.mime_type.as_str()) && (fetched.is_some() || client_files.is_some()) {
                     if let Some(paths) = &fetched {
-                        let ok = write_selection(&remote, args.serial, &file_list_text(&args.mime_type, paths)).await;
+                        let ok = write_selection(&remote, args.serial, file_list_text(&args.mime_type, paths).as_bytes()).await;
                         let _ = remote.selection_write_done(args.serial, ok).await;
                     } else if let Some(format) = client_files {
                         if waiting_files.is_empty() && download.is_none() {
@@ -358,47 +353,58 @@ async fn bridge(
                         }
                         waiting_files.push((args.serial, args.mime_type.to_string()));
                     }
-                } else if let (true, Some(t)) = (TEXT_MIMES.contains(&args.mime_type.as_str()), &native_text) {
-                    let ok = write_selection(&remote, args.serial, t).await;
-                    let _ = remote.selection_write_done(args.serial, ok).await;
-                } else if TEXT_MIMES.contains(&args.mime_type.as_str()) {
-                    waiting.push(args.serial);
-                    send(events, ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
+                } else if let Some(form) = form_of(&args.mime_type) {
+                    if let Some(c) = &native {
+                        let ok = match data_of(c, form) {
+                            Some(d) => write_selection(&remote, args.serial, d).await,
+                            None => false,
+                        };
+                        let _ = remote.selection_write_done(args.serial, ok).await;
+                    } else if client_forms.iter().any(|(f, _)| *f == form) {
+                        waiting.push((args.serial, form));
+                        ask(events, &client_forms, &waiting, &mut asked);
+                    } else {
+                        let _ = remote.selection_write_done(args.serial, false).await;
+                    }
                 } else {
                     let _ = remote.selection_write_done(args.serial, false).await;
                 }
             }
             Some(msg) = from_client.recv() => match msg {
-                FromClient::Copied { text, files } => {
-                    native_text = None;
+                FromClient::Copied { forms, files } => {
+                    native = None;
+                    client_forms = forms;
                     client_files = files;
-                    (download, fetched) = (None, None);
+                    (download, fetched, asked) = (None, None, None);
+                    for (serial, _) in waiting.drain(..) {
+                        let _ = remote.selection_write_done(serial, false).await;
+                    }
                     for (serial, _) in waiting_files.drain(..) {
                         let _ = remote.selection_write_done(serial, false).await;
                     }
                     // Mutter rejects an empty list.
-                    if !text && files.is_none() {
+                    if client_forms.is_empty() && files.is_none() {
                         continue;
                     }
                     let mut mimes: Vec<&str> = Vec::new();
                     if files.is_some() {
                         mimes.extend(FILE_MIMES);
                     }
-                    if text {
-                        mimes.extend(TEXT_MIMES);
-                    }
+                    mimes.extend(client_forms.iter().flat_map(|(f, _)| mimes_of(*f)));
                     let opts = HashMap::from([("mime-types", Value::from(mimes))]);
                     if let Err(e) = remote.set_selection(opts).await {
                         warn!(%e, "SetSelection failed");
                     }
                 }
                 FromClient::DataRequest(format) => {
-                    let text = match (&gnome_text_mime, format == ClipboardFormatId::CF_UNICODETEXT) {
-                        (Some(mime), true) => read_selection(&remote, mime).await,
-                        _ => None,
+                    let wanted = clipform::requested(format)
+                        .and_then(|f| gnome.iter().find(|(have, _)| *have == f));
+                    let data = match wanted {
+                        Some((form, mime)) => read_selection(&remote, mime).await.map(|d| (*form, d)),
+                        None => None,
                     };
-                    let response = match text {
-                        Some(t) => FormatDataResponse::new_unicode_string(&t),
+                    let response = match data {
+                        Some((form, d)) => clipform::encode(form, &d),
                         None => FormatDataResponse::new_error(),
                     };
                     send(events, ClipboardMessage::SendFormatData(response.into_owned()));
@@ -406,7 +412,7 @@ async fn bridge(
                 FromClient::NativeFiles(paths) => {
                     // A native client's files are fetched before they are offered: pastes
                     // are answered at once.
-                    native_text = None;
+                    native = None;
                     (client_files, download) = (None, None);
                     for (serial, _) in waiting_files.drain(..) {
                         let _ = remote.selection_write_done(serial, false).await;
@@ -418,10 +424,18 @@ async fn bridge(
                         warn!(%e, "SetSelection failed");
                     }
                 }
-                FromClient::NativeText(text) => {
-                    native_text = Some(text);
-                    fetched = None;
-                    let mimes: Vec<&str> = TEXT_MIMES.to_vec();
+                FromClient::Native(content) => {
+                    (fetched, client_files) = (None, None);
+                    let mimes: Vec<&str> = [Form::Text, Form::Html, Form::Png]
+                        .into_iter()
+                        .filter(|f| data_of(&content, *f).is_some())
+                        .flat_map(mimes_of)
+                        .copied()
+                        .collect();
+                    native = Some(content);
+                    if mimes.is_empty() {
+                        continue;
+                    }
                     let opts = HashMap::from([("mime-types", Value::from(mimes))]);
                     if let Err(e) = remote.set_selection(opts).await {
                         warn!(%e, "SetSelection failed");
@@ -455,18 +469,99 @@ async fn bridge(
                         send(events, ClipboardMessage::SendFileContentsResponse(response));
                     }
                 }
-                FromClient::Data(text) => {
-                    for serial in waiting.drain(..) {
-                        let ok = match &text {
-                            Some(t) => write_selection(&remote, serial, t).await,
+                FromClient::Data(data) => {
+                    let Some(form) = asked.take() else { continue };
+                    let data = data.and_then(|d| clipform::decode(form, &d));
+                    let (now, later) = waiting.drain(..).partition(|(_, f)| *f == form);
+                    waiting = later;
+                    let now: Vec<(u32, Form)> = now;
+                    for (serial, _) in now {
+                        let ok = match &data {
+                            Some(d) => write_selection(&remote, serial, d).await,
                             None => false,
                         };
                         let _ = remote.selection_write_done(serial, ok).await;
                     }
+                    ask(events, &client_forms, &waiting, &mut asked);
                 }
             },
             else => break,
         }
+    }
+}
+
+fn mimes_of(form: Form) -> &'static [&'static str] {
+    match form {
+        Form::Text => TEXT_MIMES,
+        Form::Html => &[HTML_MIME],
+        Form::Png => &[PNG_MIME],
+    }
+}
+
+fn form_of(mime: &str) -> Option<Form> {
+    [Form::Text, Form::Html, Form::Png]
+        .into_iter()
+        .find(|f| mimes_of(*f).contains(&mime))
+}
+
+/// The forms among GNOME's MIME types, each with the one to read it in.
+fn forms_of(mimes: &[String]) -> Vec<(Form, String)> {
+    [Form::Text, Form::Html, Form::Png]
+        .into_iter()
+        .filter_map(|f| {
+            let m = mimes_of(f).iter().find(|m| mimes.iter().any(|x| x == *m))?;
+            Some((f, (*m).to_owned()))
+        })
+        .collect()
+}
+
+fn data_of(c: &Content, form: Form) -> Option<&[u8]> {
+    match form {
+        Form::Text => c.text.as_deref().map(str::as_bytes),
+        Form::Html => c.html.as_deref().map(str::as_bytes),
+        Form::Png => c.png.as_deref(),
+    }
+}
+
+/// Reads GNOME's copy for native clients. The picture only when there is no text:
+/// spreadsheets and the like add one of the text itself.
+async fn read_content(
+    remote: &RemoteDesktopSessionProxy<'static>,
+    forms: &[(Form, String)],
+) -> Content {
+    let mut c = Content::default();
+    for (form, mime) in forms {
+        if *form == Form::Png && c.text.is_some() {
+            continue;
+        }
+        let Some(data) = read_selection(remote, mime).await else {
+            continue;
+        };
+        match form {
+            Form::Text => c.text = Some(String::from_utf8_lossy(&data).into_owned()),
+            Form::Html => c.html = String::from_utf8(data).ok(),
+            Form::Png => c.png = Some(data),
+        }
+    }
+    c
+}
+
+/// Asks the RDP client for what the first GNOME paste waits for, unless it is busy.
+fn ask(
+    events: &Events,
+    forms: &[(Form, ClipboardFormatId)],
+    waiting: &[(u32, Form)],
+    asked: &mut Option<Form>,
+) {
+    if asked.is_some() {
+        return;
+    }
+    let Some((_, form)) = waiting.first() else {
+        return;
+    };
+    if let Some((_, id)) = forms.iter().find(|(f, _)| f == form) {
+        *asked = Some(*form);
+        send(events, ClipboardMessage::SendInitiatePaste(*id));
     }
 }
 
@@ -505,7 +600,7 @@ async fn step_download(
     *fetched = next;
     for (serial, mime) in waiting.drain(..) {
         let ok = match fetched.as_ref() {
-            Some(paths) => write_selection(remote, serial, &file_list_text(&mime, paths)).await,
+            Some(paths) => write_selection(remote, serial, file_list_text(&mime, paths).as_bytes()).await,
             None => false,
         };
         let _ = remote.selection_write_done(serial, ok).await;
@@ -534,7 +629,7 @@ fn set_blocking(fd: &std::os::fd::OwnedFd) {
     }
 }
 
-async fn read_selection(remote: &RemoteDesktopSessionProxy<'static>, mime: &str) -> Option<String> {
+async fn read_selection(remote: &RemoteDesktopSessionProxy<'static>, mime: &str) -> Option<Vec<u8>> {
     let fd = match remote.selection_read(mime).await {
         Ok(fd) => fd,
         Err(e) => {
@@ -545,14 +640,18 @@ async fn read_selection(remote: &RemoteDesktopSessionProxy<'static>, mime: &str)
     let fd: std::os::fd::OwnedFd = fd.into();
     set_blocking(&fd);
     tokio::task::spawn_blocking(move || {
-        let mut f = std::fs::File::from(fd);
+        let mut f = std::fs::File::from(fd).take(MAX_CONTENT as u64 + 1);
         let mut buf = Vec::new();
         if let Err(e) = f.read_to_end(&mut buf) {
             warn!(%e, "Reading the GNOME clipboard failed");
             return None;
         }
+        if buf.len() > MAX_CONTENT {
+            warn!("What was copied in GNOME is too large to send");
+            return None;
+        }
         debug!(bytes = buf.len(), "Read the GNOME clipboard");
-        Some(String::from_utf8_lossy(&buf).into_owned())
+        Some(buf)
     })
     .await
     .ok()
@@ -562,25 +661,25 @@ async fn read_selection(remote: &RemoteDesktopSessionProxy<'static>, mime: &str)
 async fn write_selection(
     remote: &RemoteDesktopSessionProxy<'static>,
     serial: u32,
-    text: &str,
+    data: &[u8],
 ) -> bool {
     let Ok(fd) = remote.selection_write(serial).await else {
         return false;
     };
     let fd: std::os::fd::OwnedFd = fd.into();
     set_blocking(&fd);
-    let bytes = text.trim_end_matches('\0').as_bytes().to_vec();
+    let bytes = data.to_vec();
     tokio::task::spawn_blocking(move || std::fs::File::from(fd).write_all(&bytes).is_ok())
         .await
         .unwrap_or(false)
 }
 
-impl crate::native::TextClipboard for ClipboardHub {
-    fn set(&self, text: String) {
-        ClipboardHub::set(self, text);
+impl crate::native::SessionClipboard for ClipboardHub {
+    fn set(&self, content: Content) {
+        let _ = self.to_bridge.send(FromClient::Native(content));
     }
 
-    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
+    fn subscribe(&self) -> broadcast::Receiver<Arc<Content>> {
         self.from_session.subscribe()
     }
 
@@ -590,7 +689,7 @@ impl crate::native::TextClipboard for ClipboardHub {
 
     fn subscribe_files(
         &self,
-    ) -> Option<tokio::sync::broadcast::Receiver<Vec<std::path::PathBuf>>> {
+    ) -> Option<broadcast::Receiver<Vec<std::path::PathBuf>>> {
         Some(self.files_from_session.subscribe())
     }
 }

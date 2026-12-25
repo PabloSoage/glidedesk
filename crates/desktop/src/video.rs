@@ -46,11 +46,13 @@ pub enum Event {
     Layout(Vec<glidedesk_proto::Monitor>),
     Cursor(glidedesk_proto::Cursor),
     /// Text copied in the session.
-    Clipboard(String),
+    Clipboard(glidedesk_proto::clip::Content),
     /// The link is poor (a short line), or good again.
     LinkWarning(Option<String>),
     /// Files copied in the session, fetched to these paths.
     Files(Vec<std::path::PathBuf>),
+    /// Something to show for some seconds.
+    Notice(String),
     Ended(String),
     /// Window menu entries (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -165,8 +167,8 @@ impl VideoSink for Sink {
         }
     }
 
-    fn clipboard(&mut self, text: &str) {
-        (self.notify)(Event::Clipboard(text.to_owned()));
+    fn content(&mut self, content: glidedesk_proto::clip::Content) {
+        (self.notify)(Event::Clipboard(content));
     }
 
     fn link_warning(&mut self, warning: Option<&str>) {
@@ -175,6 +177,19 @@ impl VideoSink for Sink {
 
     fn files(&mut self, paths: Vec<std::path::PathBuf>) {
         (self.notify)(Event::Files(paths));
+    }
+
+    fn received(&mut self, paths: Vec<std::path::PathBuf>) {
+        let names: Vec<_> = paths
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy())
+            .collect();
+        (self.notify)(Event::Notice(format!("Received {}", names.join(", "))));
+    }
+
+    fn notice(&mut self, text: &str) {
+        (self.notify)(Event::Notice(text.to_owned()));
     }
 
     fn layout(&mut self, monitors: &[glidedesk_proto::Monitor]) {

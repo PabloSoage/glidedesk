@@ -149,12 +149,16 @@ fn args_file(args: &[String]) -> Result<String> {
 }
 
 /// A security descriptor from SDDL, freed on drop.
-struct Descriptor(PSECURITY_DESCRIPTOR);
+pub struct Descriptor(pub PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
+    pub fn from_text(sddl: &str) -> Result<Self> {
+        Self::new(PCWSTR(wide(sddl).as_ptr()))
+    }
+
     fn new(sddl: PCWSTR) -> Result<Self> {
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: a constant SDDL string; `sd` receives a LocalAlloc'd descriptor.
+        // SAFETY: a NUL-terminated SDDL string; `sd` receives a LocalAlloc'd descriptor.
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl,

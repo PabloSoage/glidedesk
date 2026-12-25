@@ -155,7 +155,7 @@ mod linux {
                         Some((at, left)) => {
                             self.data[at..at + s.data.len()].copy_from_slice(&s.data);
                             let left = left - s.data.len();
-                            self.write = Some((at + s.data.len(), left)).filter(|_| left > 0);
+                            self.write = (left > 0).then_some((at + s.data.len(), left));
                             if left == 0 {
                                 self.status(0);
                             }

@@ -65,8 +65,13 @@ pub enum Input {
     Disconnect,
     /// Text copied on the client (native protocol; RDP clients use CLIPRDR).
     Clipboard(String),
+    /// Text with its formatting, or a picture, copied on the client (native protocol; servers
+    /// before version 7 get the text).
+    Content(glidedesk_proto::clip::Content),
     /// Files copied on the client (native protocol, servers from version 4).
     Files(Vec<std::path::PathBuf>),
+    /// Files for the server's downloads folder (native protocol, servers from version 7).
+    SendFiles(Vec<std::path::PathBuf>),
 }
 
 /// NLA with NTLM does not need network access beyond the RDP connection.
@@ -321,7 +326,7 @@ fn operations(ev: Input) -> Vec<Operation> {
         } else {
             Operation::UnicodeKeyReleased(ch)
         }],
-        Input::Resize { .. } | Input::Disconnect | Input::Clipboard(_) | Input::Files(_) => {
+        Input::Resize { .. } | Input::Disconnect | Input::Clipboard(_) | Input::Content(_) | Input::Files(_) | Input::SendFiles(_) => {
             Vec::new()
         }
     }

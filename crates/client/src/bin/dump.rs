@@ -63,6 +63,16 @@ struct Args {
     /// is plugged in (1-4). Repeatable. For servers with --usb.
     #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
     usb: Vec<String>,
+    /// With --native: send this file to the server's downloads folder. Repeatable.
+    #[arg(long, value_name = "FILE")]
+    send: Vec<std::path::PathBuf>,
+    /// With --native: take the files the server sends, into this folder.
+    #[arg(long, value_name = "FOLDER")]
+    downloads: Option<std::path::PathBuf>,
+    /// With --native: copy this PNG to the session; what is copied there is described on
+    /// stderr.
+    #[arg(long, value_name = "FILE")]
+    copy_picture: Option<std::path::PathBuf>,
 }
 
 /// The video of one monitor other than monitor 0.
@@ -85,6 +95,21 @@ struct FileSink {
 }
 
 impl VideoSink for FileSink {
+    fn content(&mut self, c: glidedesk_client::Content) {
+        let len = |b: Option<&[u8]>| b.map_or(0, <[u8]>::len);
+        eprintln!(
+            "copied: text {:?}, HTML {:?}, picture of {} bytes",
+            c.text,
+            c.html,
+            len(c.png.as_deref())
+        );
+    }
+    fn received(&mut self, paths: Vec<std::path::PathBuf>) {
+        eprintln!("received {paths:?}");
+    }
+    fn notice(&mut self, text: &str) {
+        eprintln!("notice: {text}");
+    }
     fn yuv444(&self) -> bool {
         self.yuv444
     }
@@ -177,6 +202,7 @@ async fn main() -> Result<()> {
             monitors,
             forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
             usb: glidedesk_tunnel::usb::Shares::of(a.usb),
+            downloads: a.downloads,
         };
         tokio::spawn(async move {
             glidedesk_client::native::run(opts, shared, rx)
@@ -195,6 +221,16 @@ async fn main() -> Result<()> {
         };
         tokio::spawn(run(opts, shared, rx))
     };
+    // Read once the session is up.
+    if !a.send.is_empty() {
+        let _ = tx.send(Input::SendFiles(a.send));
+    }
+    if let Some(p) = a.copy_picture {
+        let _ = tx.send(Input::Content(glidedesk_client::Content {
+            png: Some(std::fs::read(p)?),
+            ..Default::default()
+        }));
+    }
     let start = Instant::now();
     let total = Duration::from_secs(a.seconds);
     let mut resized = false;

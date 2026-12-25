@@ -27,5 +27,5 @@ socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-ndk = { version = "0.9", features = ["media", "api-level-29"] }
+ndk = { version = "0.9", features = ["audio", "media", "api-level-29"] }
 tracing-subscriber = "0.3"

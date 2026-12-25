@@ -88,7 +88,7 @@ struct Parts {
     surround: Option<broadcast::Sender<Vec<u8>>>,
     clipboard: Option<Box<dyn ironrdp_server::CliprdrServerFactory>>,
     /// The same clipboard for the native front end.
-    text_clipboard: Option<Arc<dyn crate::native::TextClipboard>>,
+    session_clipboard: Option<Arc<dyn crate::native::SessionClipboard>>,
     /// Size the session starts with.
     size: (u32, u32),
     /// Further monitors, where the session can show them.
@@ -175,7 +175,7 @@ async fn gnome(
         audio,
         surround,
         clipboard: Some(Box::new(clipboard)),
-        text_clipboard: Some(Arc::new(hub)),
+        session_clipboard: Some(Arc::new(hub)),
         size: (w, h),
         displays: Some(Arc::new(displays)),
         stop: Some(Box::pin(async move {
@@ -188,6 +188,18 @@ async fn gnome(
 #[cfg(feature = "x11")]
 fn x11(display: Option<&str>, fps: u32) -> Result<Parts> {
     let s = crate::x11session::start(display, fps)?;
+    if let Some(d) = display {
+        // For the clipboard, and for the apps clients open.
+        // SAFETY: at start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var("DISPLAY", d) };
+    }
+    #[cfg(not(target_os = "android"))]
+    let session_clipboard = crate::x11clip::X11Clipboard::start()
+        .map_err(|e| warn!(e, "No clipboard"))
+        .ok()
+        .map(|c| Arc::new(c) as Arc<dyn crate::native::SessionClipboard>);
+    #[cfg(target_os = "android")]
+    let session_clipboard = None;
     Ok(Parts {
         size: s.size,
         source: Box::new(s.source),
@@ -199,7 +211,7 @@ fn x11(display: Option<&str>, fps: u32) -> Result<Parts> {
             .ok(),
         surround: None,
         clipboard: None,
-        text_clipboard: None,
+        session_clipboard,
         displays: None,
         stop: None,
     })
@@ -233,7 +245,7 @@ fn windows(
         clipboard: clipboard
             .clone()
             .map(|c| Box::new(c) as Box<dyn ironrdp_server::CliprdrServerFactory>),
-        text_clipboard: clipboard.map(|c| Arc::new(c) as Arc<dyn crate::native::TextClipboard>),
+        session_clipboard: clipboard.map(|c| Arc::new(c) as Arc<dyn crate::native::SessionClipboard>),
         displays: None,
         stop,
     })
@@ -394,7 +406,8 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
                         cursor: parts.cursor.clone(),
                         audio: parts.audio.clone(),
                         input: input.clone(),
-                        clipboard: parts.text_clipboard.clone(),
+                        clipboard: parts.session_clipboard.clone(),
+                        jobs: crate::sendfiles::listen(),
                         auth_limiter: native_limiter,
                         apps: Arc::clone(&apps),
                         forward: opts.forward,
@@ -423,7 +436,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
                         cursor: parts.cursor.clone(),
                         audio: parts.audio.clone(),
                         input: input.clone(),
-                        clipboard: parts.text_clipboard.clone(),
+                        clipboard: parts.session_clipboard.clone(),
                         auth_limiter: web_limiter,
                         apps: Arc::clone(&web_apps),
                     })

@@ -28,6 +28,26 @@ pub fn log_path() -> PathBuf {
         .join("glidedesk.log")
 }
 
+/// Where the files that the server sends go.
+pub fn downloads() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        };
+        // SAFETY: a known folder's id; the string is freed once copied.
+        unsafe {
+            let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+            let path = p.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(p.0.cast()));
+            path
+        }
+    }
+    #[cfg(not(windows))]
+    glidedesk_proto::files::downloads()
+}
+
 /// Logs to stderr and to the log file (started afresh on each run).
 pub fn init_logging() {
     let filter =

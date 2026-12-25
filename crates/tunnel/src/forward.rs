@@ -606,7 +606,7 @@ mod tests {
 
     async fn settled(f: &Forwards) -> State {
         for _ in 0..500 {
-            match f.list().pop().unwrap().state {
+            match f.list().pop().expect("no port to listen on").state {
                 State::Waiting => tokio::time::sleep(Duration::from_millis(10)).await,
                 s => return s,
             }
@@ -625,32 +625,54 @@ mod tests {
         assert!(back == data);
     }
 
+    /// Whether what is sent there comes back. A connection alone says little: WSL accepts
+    /// them for some seconds on ports already closed.
+    async fn answers(port: u16) -> bool {
+        let Ok(mut s) = TcpStream::connect((LOCALHOST, port)).await else {
+            return false;
+        };
+        let mut b = [0; 1];
+        s.write_all(b"x").await.is_ok()
+            && matches!(
+                tokio::time::timeout(Duration::from_secs(1), s.read(&mut b)).await,
+                Ok(Ok(1))
+            )
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn both_directions() {
         for direction in [Direction::Local, Direction::Remote] {
             let forwards = session(Policy::default());
-            let listen = free_port().await;
-            let f = Forward {
+            let mut f = Forward {
                 direction,
                 listen_host: LOCALHOST.into(),
-                listen_port: listen,
+                listen_port: 0,
                 host: LOCALHOST.into(),
                 port: echo().await,
             };
-            forwards.add(f.clone());
+            // Someone else may take the port between finding it free and listening on it.
+            for _ in 0..5 {
+                f.listen_port = free_port().await;
+                forwards.add(f.clone());
+                if settled(&forwards).await == State::Active {
+                    break;
+                }
+                forwards.remove(&f);
+            }
             assert_eq!(settled(&forwards).await, State::Active);
+            let listen = f.listen_port;
             tokio::join!(round_trip(listen), round_trip(listen), round_trip(listen));
             // Removed during the session: the port closes.
             forwards.remove(&f);
             let mut open = true;
             for _ in 0..200 {
-                open = TcpStream::connect((LOCALHOST, listen)).await.is_ok();
+                open = answers(listen).await;
                 if !open {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            assert!(!open, "{direction:?} still listening");
+            assert!(!open, "{direction:?} still forwarding");
         }
     }
 

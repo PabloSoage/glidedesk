@@ -112,7 +112,9 @@ async fn read_vec<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> io::Result<Vec
 async fn read_packets<R: AsyncRead + Unpin>(r: &mut R, n: u32) -> io::Result<Vec<Packet>> {
     let raw = read_vec(r, n as usize * PACKET).await?;
     Ok(raw
-        .chunks_exact(PACKET)
+        .as_chunks::<PACKET>()
+        .0
+        .iter()
         .map(|c| {
             let mut f = Fields(c);
             Packet {

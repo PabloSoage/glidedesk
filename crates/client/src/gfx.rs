@@ -33,6 +33,13 @@ pub trait VideoSink: Send {
     fn audio(&mut self, _pcm: &[u8]) {}
     /// Text copied in the session (native protocol).
     fn clipboard(&mut self, _text: &str) {}
+    /// Anything copied in the session (native protocol). A sink that shows no more than text
+    /// needs only [`VideoSink::clipboard`].
+    fn content(&mut self, content: glidedesk_proto::clip::Content) {
+        if let Some(text) = &content.text {
+            self.clipboard(text);
+        }
+    }
     /// The link is poor or bad (a short line to show the user, see
     /// [`glidedesk_proto::link::LinkStats::warning`]), or good again (`None`). Native
     /// protocol; called only when it changes.
@@ -40,6 +47,10 @@ pub trait VideoSink: Send {
     /// Files copied in the session, fetched to these local paths (native protocol): put
     /// them on the local clipboard.
     fn files(&mut self, _paths: Vec<std::path::PathBuf>) {}
+    /// Files sent from the session, now in the downloads folder at these paths.
+    fn received(&mut self, _paths: Vec<std::path::PathBuf>) {}
+    /// Something to tell the user once, such as how sending files went.
+    fn notice(&mut self, _text: &str) {}
     /// The apps the server can open instead of the desktop (native protocol, version 3).
     fn apps(&mut self, _names: &[String]) {}
     /// Access units handed over and not decoded yet. The native client acknowledges frames

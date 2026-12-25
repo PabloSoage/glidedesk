@@ -100,7 +100,7 @@ rustTargets.forEach { target ->
         inputs.file("../../Cargo.lock")
         outputs.dir("src/main/jniLibs/$target")
         commandLine(
-            cargoCommand, "ndk", "-t", target, "-o", "android/app/src/main/jniLibs",
+            cargoCommand, "ndk", "-t", target, "--platform", "29", "-o", "android/app/src/main/jniLibs",
             "build", "--release", "-p", "glidedesk-android",
         )
     }

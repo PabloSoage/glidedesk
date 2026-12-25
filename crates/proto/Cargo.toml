@@ -19,9 +19,25 @@ tokio = { version = "1", features = ["io-util"] }
 # `--features tls`: the TLS settings both ends share (tls.rs).
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 
+# `--features images`: pictures on the clipboard as pixels; `clipboard`: this computer's own
+# (clip.rs).
+png = { version = "0.18", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"], optional = true }
+
+# Both tell when something is copied.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_DataExchange"], optional = true }
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+x11rb = { version = "0.13", features = ["xfixes"], optional = true }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }
 
 [features]
 ring = ["dep:ring"]
 tls = ["dep:rustls"]
+images = ["dep:png"]
+clipboard = ["images", "dep:arboard", "dep:windows-sys", "dep:x11rb"]

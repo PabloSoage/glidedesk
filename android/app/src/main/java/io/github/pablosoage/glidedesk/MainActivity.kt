@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -30,6 +31,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,7 +44,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.pablosoage.glidedesk.update.AppUpdate
 import io.github.pablosoage.glidedesk.update.UpdateDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -61,8 +65,17 @@ class MainActivity : ComponentActivity() {
         return best.refreshRate.roundToInt()
     }
 
+    /** Files shared from another app, until they are sent to the session. */
+    private val shared = kotlinx.coroutines.flow.MutableStateFlow<List<android.net.Uri>>(emptyList())
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        shared.value += Files.shared(this, intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) shared.value = Files.shared(this, intent)
         enableEdgeToEdge()
         // The Rust core fetches the session's copied files under the temporary folder: the
         // app's cache, which ClipboardBridge shares through FileProvider.
@@ -100,6 +113,19 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     val s = session
+                    val waiting by shared.collectAsState()
+                    LaunchedEffect(s, waiting) {
+                        if (waiting.isEmpty()) return@LaunchedEffect
+                        if (s == null) {
+                            message = "Connect, and what you shared will be sent (${waiting.size})"
+                            return@LaunchedEffect
+                        }
+                        // Taken by the session's loop once it has logged in.
+                        val paths = withContext(Dispatchers.IO) { Files.copyIn(this@MainActivity, waiting) }
+                        if (paths.isNotEmpty()) s.sendFiles(paths)
+                        // Last: this starts the effect again.
+                        shared.value -= waiting.toSet()
+                    }
                     if (s == null) {
                         ConnectScreen(prefs, message) { host, port, user, password, sc, lowLatency, app, forwards ->
                             scale = sc
@@ -327,6 +353,9 @@ private fun Updates(prefs: android.content.SharedPreferences) {
     }
 }
 
+private fun toast(context: Context, text: String) =
+    android.widget.Toast.makeText(context, text, android.widget.Toast.LENGTH_LONG).show()
+
 @Composable
 private fun SessionScreen(
     session: NativeSession,
@@ -337,6 +366,7 @@ private fun SessionScreen(
     var state by remember { mutableStateOf(NativeSession.State.CONNECTING) }
     var view by remember { mutableStateOf<SessionView?>(null) }
     var warning by remember { mutableStateOf<String?>(null) }
+    var usbDialog by remember { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val clipboard = remember(session) { ClipboardBridge(context, session) }
     androidx.compose.runtime.DisposableEffect(clipboard) {
@@ -349,6 +379,11 @@ private fun SessionScreen(
             state = session.state
             warning = session.warning
             clipboard.poll()
+            session.takeNotice()?.let { toast(context, it) }
+            session.takeReceived()?.let { paths ->
+                val n = withContext(Dispatchers.IO) { Files.keep(context, paths) }
+                toast(context, if (n == 1) "Received a file: it is in Download" else "Received $n files: they are in Download")
+            }
             if (!appsSeen) {
                 val apps = session.apps
                 if (apps.isNotEmpty()) {
@@ -374,6 +409,7 @@ private fun SessionScreen(
         controller?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         onDispose { controller?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars()) }
     }
+    if (usbDialog) UsbDialog(session) { usbDialog = false }
     Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { ctx -> SessionView(ctx, session, scale).also { view = it; it.requestFocus() } },
@@ -404,6 +440,11 @@ private fun SessionScreen(
                     imm.showSoftInput(it, InputMethodManager.SHOW_IMPLICIT)
                 }
             }) { androidx.compose.material3.Icon(Icons.Filled.Keyboard, "Keyboard") }
+            if (session.lowLatency && UsbShare.available(context)) {
+                SmallFloatingActionButton(onClick = { usbDialog = true }) {
+                    androidx.compose.material3.Icon(Icons.Filled.Usb, "USB devices")
+                }
+            }
             SmallFloatingActionButton(onClick = { onEnd("") }) {
                 androidx.compose.material3.Icon(Icons.Filled.Close, "Disconnect")
             }

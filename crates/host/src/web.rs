@@ -309,7 +309,7 @@ pub struct Front {
     pub cursor: watch::Receiver<Option<CursorEvent>>,
     pub audio: Option<broadcast::Sender<Vec<u8>>>,
     pub input: InputForwarder,
-    pub clipboard: Option<Arc<dyn crate::native::TextClipboard>>,
+    pub clipboard: Option<Arc<dyn crate::native::SessionClipboard>>,
     pub auth_limiter: Arc<crate::auth::RateLimiter>,
     /// Apps the browser can open instead of the desktop.
     pub apps: Arc<crate::apps::Runner>,
@@ -597,7 +597,7 @@ async fn notes_task(
                         }
                         InputMsg::Clip { text } => {
                             if let Some(c) = &front.clipboard {
-                                c.set(text);
+                                c.set(glidedesk_proto::clip::Content::text(text));
                             }
                         }
                         InputMsg::Text { ch } => {
@@ -634,7 +634,7 @@ async fn notes_task(
                 Err(broadcast::error::RecvError::Closed) => app_exits = front.apps.subscribe(),
             },
             t = async { match clip.as_mut() { Some(c) => c.recv().await, None => std::future::pending().await } } => match t {
-                Ok(text) => {
+                Ok(c) => if let Some(text) = &c.text {
                     // [2, UTF-8]: text copied in the session.
                     let mut msg = vec![2];
                     msg.extend_from_slice(text.as_bytes());

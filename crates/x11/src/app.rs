@@ -434,7 +434,8 @@ fn run() -> Result<()> {
                     app: a.app,
                     monitors: Vec::new(),
                     forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
-            usb: glidedesk_tunnel::usb::Shares::of(a.usb),
+                    usb: glidedesk_tunnel::usb::Shares::of(a.usb),
+                    downloads: glidedesk_proto::files::downloads(),
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await

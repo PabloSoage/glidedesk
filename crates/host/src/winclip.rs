@@ -1,17 +1,19 @@
-//! Clipboard between the clients (RDP and native) and the Windows session: text, and files
-//! with RDP clients (as `mstsc` does, see [`crate::filecopy`]).
+//! Clipboard between the clients (RDP and native) and the Windows session: text (with
+//! its formatting), pictures, and files with RDP clients (as `mstsc` does, see [`crate::filecopy`]).
 //!
-//! A thread watches the clipboard sequence number. Text copied in Windows goes to native
+//! A thread watches the clipboard sequence number. What is copied in Windows goes to native
 //! clients at once and is announced to the RDP client (which asks for it when it pastes).
-//! Text copied on an RDP client is fetched as soon as it is announced and put on the Windows
+//! What is copied on an RDP client is fetched as soon as it is announced and put on the Windows
 //! clipboard, as is a native client's. Files copied in Windows are offered to the RDP client,
 //! which reads them when it pastes; files copied on the RDP client are fetched at once into
 //! a cache folder and put on the Windows clipboard (`CF_HDROP`) when they have all arrived.
 
+use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use glidedesk_proto::clip::{Content, Form, local};
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags,
@@ -24,7 +26,9 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
+use crate::clipform;
 use crate::filecopy::{self, Download, Offer};
+use crate::userfiles::as_user;
 
 /// How often the clipboard is checked for changes.
 const POLL: Duration = Duration::from_millis(250);
@@ -34,10 +38,10 @@ const MAX_EAGER_BYTES: u64 = 4 << 30;
 
 #[derive(Debug)]
 enum Msg {
-    /// The RDP client copied; whether text is among its formats, and the id of its file list
-    /// format if it copied files.
+    /// The RDP client copied; the forms it has it in with their format ids, and the id of its
+    /// file list format if it copied files.
     Copied {
-        text: bool,
+        forms: Vec<(Form, ClipboardFormatId)>,
         files: Option<ClipboardFormatId>,
     },
     /// The RDP client's file list (answer to our paste of its file list format).
@@ -55,9 +59,9 @@ enum Msg {
     /// The RDP client wants our clipboard in this format.
     DataRequest(ClipboardFormatId),
     /// The RDP client's answer to our paste request.
-    Data(Option<String>),
-    /// A native client copied this text.
-    NativeText(String),
+    Data(Option<Vec<u8>>),
+    /// A native client copied this.
+    Native(Content),
     /// A native client copied files, already fetched to these paths.
     NativeFiles(Vec<std::path::PathBuf>),
 }
@@ -68,7 +72,7 @@ type Events = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<ServerEvent>>>
 pub struct WinClipboard {
     events: Events,
     to_thread: mpsc::Sender<Msg>,
-    from_session: broadcast::Sender<String>,
+    from_session: broadcast::Sender<Arc<Content>>,
     /// Files copied in Windows (their paths), for native clients.
     files_from_session: broadcast::Sender<Vec<std::path::PathBuf>>,
 }
@@ -110,12 +114,12 @@ fn run(
     mut clipboard: arboard::Clipboard,
     rx: &mpsc::Receiver<Msg>,
     events: &Events,
-    to_native: &broadcast::Sender<String>,
+    to_native: &broadcast::Sender<Arc<Content>>,
     files_to_native: &broadcast::Sender<Vec<std::path::PathBuf>>,
 ) {
     let mut seen = sequence();
-    let set = |clipboard: &mut arboard::Clipboard, text: String| {
-        if let Err(e) = clipboard.set_text(text) {
+    let set = |clipboard: &mut arboard::Clipboard, content: &Content| {
+        if let Err(e) = local::write(clipboard, content) {
             warn!(%e, "Could not set the Windows clipboard");
         }
         // Our own change: not announced back.
@@ -125,17 +129,27 @@ fn run(
     let mut offer = Offer::default();
     // The RDP client's files on their way here.
     let mut download: Option<Download> = None;
+    // The RDP client's copy, asked for form by form: what is still to ask for (the first is
+    // the one asked), and what has arrived.
+    let mut to_ask: Vec<(Form, ClipboardFormatId)> = Vec::new();
+    let mut arrived = Content::default();
     loop {
         match rx.recv_timeout(POLL) {
-            Ok(Msg::Copied { text, files }) => {
+            Ok(Msg::Copied { mut forms, files }) => {
                 download = None;
+                arrived = Content::default();
+                to_ask.clear();
                 if let Some(format) = files {
                     send(events, ClipboardMessage::SendInitiatePaste(format));
-                } else if text {
-                    send(
-                        events,
-                        ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT),
-                    );
+                    continue;
+                }
+                // A picture of a text that is there too is not worth fetching.
+                if forms.iter().any(|(f, _)| *f == Form::Text) {
+                    forms.retain(|(f, _)| *f != Form::Png);
+                }
+                to_ask = forms;
+                if let Some((_, id)) = to_ask.first() {
+                    send(events, ClipboardMessage::SendInitiatePaste(*id));
                 }
             }
             Ok(Msg::FileList {
@@ -150,8 +164,11 @@ fn run(
                     );
                     continue;
                 }
-                let started = filecopy::new_download_dir()
-                    .and_then(|dir| Download::new(&dir, &files, clip_data_id));
+                let started = as_user(|| {
+                    filecopy::new_download_dir()
+                        .and_then(|dir| Download::new(&dir, &files, clip_data_id))
+                        .map_err(io::Error::other)
+                });
                 match started {
                     Ok(d) => {
                         info!(
@@ -167,7 +184,11 @@ fn run(
             }
             Ok(Msg::FileContents { stream_id, data }) => {
                 let Some(d) = download.as_mut() else { continue };
-                if let Err(e) = d.on_response(stream_id, data.as_deref()) {
+                let took = as_user(|| {
+                    d.on_response(stream_id, data.as_deref())
+                        .map_err(io::Error::other)
+                });
+                if let Err(e) = took {
                     warn!(
                         error = format!("{e:#}"),
                         "Fetching the client's files failed"
@@ -178,14 +199,31 @@ fn run(
                 seen = step_download(&mut download, &mut clipboard, events).unwrap_or(seen);
             }
             Ok(Msg::FileRequest(req)) => {
-                send(
-                    events,
-                    ClipboardMessage::SendFileContentsResponse(offer.answer(&req)),
-                );
+                if let Ok(r) = as_user(|| Ok(offer.answer(&req))) {
+                    send(events, ClipboardMessage::SendFileContentsResponse(r));
+                }
             }
-            Ok(Msg::Data(Some(text))) => seen = set(&mut clipboard, text),
-            Ok(Msg::Data(None)) => debug!("The client sent no clipboard text"),
-            Ok(Msg::NativeText(text)) => seen = set(&mut clipboard, text),
+            Ok(Msg::Data(data)) => {
+                if to_ask.is_empty() {
+                    continue;
+                }
+                let (form, _) = to_ask.remove(0);
+                let data = data.and_then(|d| clipform::decode(form, &d));
+                let text = |d: Option<Vec<u8>>| d.and_then(|d| String::from_utf8(d).ok());
+                match form {
+                    Form::Text => arrived.text = text(data),
+                    Form::Html => arrived.html = text(data),
+                    Form::Png => arrived.png = data,
+                }
+                if let Some((_, id)) = to_ask.first() {
+                    send(events, ClipboardMessage::SendInitiatePaste(*id));
+                } else if arrived.is_empty() {
+                    debug!("The client sent nothing for the clipboard");
+                } else {
+                    seen = set(&mut clipboard, &std::mem::take(&mut arrived));
+                }
+            }
+            Ok(Msg::Native(content)) => seen = set(&mut clipboard, &content),
             Ok(Msg::NativeFiles(paths)) => {
                 download = None;
                 if let Err(e) = clipboard.set().file_list(&paths) {
@@ -194,12 +232,19 @@ fn run(
                 seen = sequence();
             }
             Ok(Msg::DataRequest(format)) => {
-                let text = (format == ClipboardFormatId::CF_UNICODETEXT)
-                    .then(|| clipboard.get_text().ok())
-                    .flatten();
-                let response = match text {
-                    Some(t) => FormatDataResponse::new_unicode_string(&t),
-                    None => FormatDataResponse::new_error(),
+                let form = clipform::requested(format);
+                let content = form
+                    .map(|_| local::read(&mut clipboard))
+                    .unwrap_or_default();
+                let data = match form {
+                    Some(Form::Text) => content.text.map(String::into_bytes),
+                    Some(Form::Html) => content.html.map(String::into_bytes),
+                    Some(Form::Png) => content.png,
+                    None => None,
+                };
+                let response = match (form, data) {
+                    (Some(form), Some(d)) => clipform::encode(form, &d),
+                    _ => FormatDataResponse::new_error(),
                 };
                 send(
                     events,
@@ -220,7 +265,7 @@ fn run(
             if files_to_native.receiver_count() > 0 {
                 let _ = files_to_native.send(paths.clone());
             }
-            match Offer::new(&paths) {
+            match as_user(|| Offer::new(&paths).map_err(io::Error::other)) {
                 Ok(o) => {
                     debug!(files = o.paths.len(), "Windows clipboard has files");
                     send(
@@ -233,17 +278,19 @@ fn run(
             }
             continue;
         }
-        let Ok(text) = clipboard.get_text() else {
+        let content = local::read(&mut clipboard);
+        if content.is_empty() {
             continue;
-        };
+        }
         debug!("Windows clipboard changed");
-        let _ = to_native.send(text);
-        send(
-            events,
-            ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(
-                ClipboardFormatId::CF_UNICODETEXT,
-            )]),
-        );
+        let forms = [
+            (Form::Text, content.text.is_some()),
+            (Form::Html, content.html.is_some()),
+            (Form::Png, content.png.is_some()),
+        ];
+        let formats = clipform::offer(forms.into_iter().filter(|f| f.1).map(|f| f.0));
+        let _ = to_native.send(Arc::new(content));
+        send(events, ClipboardMessage::SendInitiateCopy(formats));
     }
 }
 
@@ -255,7 +302,7 @@ fn step_download(
     events: &Events,
 ) -> Option<u32> {
     let d = download.as_mut()?;
-    match d.next_request() {
+    match as_user(|| d.next_request().map_err(io::Error::other)) {
         Ok(Some(req)) => {
             send(events, ClipboardMessage::SendFileContentsRequest(req));
             None
@@ -304,12 +351,12 @@ pub(crate) fn file_list_format(formats: &[ClipboardFormat]) -> Option<ClipboardF
         .map(|f| f.id())
 }
 
-impl crate::native::TextClipboard for WinClipboard {
-    fn set(&self, text: String) {
-        let _ = self.to_thread.send(Msg::NativeText(text));
+impl crate::native::SessionClipboard for WinClipboard {
+    fn set(&self, content: Content) {
+        let _ = self.to_thread.send(Msg::Native(content));
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<String> {
+    fn subscribe(&self) -> broadcast::Receiver<Arc<Content>> {
         self.from_session.subscribe()
     }
 
@@ -367,11 +414,9 @@ impl CliprdrBackend for Backend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        let text = available_formats
-            .iter()
-            .any(|f| f.id() == ClipboardFormatId::CF_UNICODETEXT);
+        let forms = clipform::offered(available_formats);
         let files = file_list_format(available_formats);
-        let _ = self.to_thread.send(Msg::Copied { text, files });
+        let _ = self.to_thread.send(Msg::Copied { forms, files });
     }
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
@@ -386,12 +431,8 @@ impl CliprdrBackend for Backend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let text = if response.is_error() {
-            None
-        } else {
-            response.to_unicode_string().ok()
-        };
-        let _ = self.to_thread.send(Msg::Data(text));
+        let data = (!response.is_error()).then(|| response.data().to_vec());
+        let _ = self.to_thread.send(Msg::Data(data));
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {

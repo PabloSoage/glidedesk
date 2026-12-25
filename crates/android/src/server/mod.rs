@@ -897,7 +897,15 @@ where
                     error: Some("no files are copied".to_owned()),
                 }));
             }
-            ClientMsg::Clipboard(_) | ClientMsg::Files { .. } | ClientMsg::FileData(_) => {}
+            ClientMsg::Clipboard(_)
+            | ClientMsg::Clip(_)
+            | ClientMsg::Files { .. }
+            | ClientMsg::FileData(_)
+            | ClientMsg::Received { .. } => {}
+            ClientMsg::Send { id, .. } => {
+                let error = Some("a phone server takes no files".to_owned());
+                let _ = ctl_tx.send(ServerMsg::Received { id, error });
+            }
             ClientMsg::Hello { .. } | ClientMsg::Attach { .. } => warn!("Second login ignored"),
             // One screen: a client that asks for several monitors (version 6) gets it alone.
             ClientMsg::Monitors(_) => {

@@ -3,8 +3,6 @@ package io.github.pablosoage.glidedesk
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
@@ -34,8 +32,10 @@ class ClipboardBridge(private val context: Context, private val session: NativeS
     /** Called often from the session screen: what the session copied goes on the clipboard. */
     fun poll() {
         val cb = clipboard ?: return
-        session.takeClipboard()?.let { text ->
-            val clip = ClipData.newPlainText(LABEL, text)
+        session.takeClipboard()?.let { copy ->
+            val html = copy.getOrNull(1)
+            val clip = if (html != null) ClipData.newHtmlText(LABEL, copy[0], html)
+            else ClipData.newPlainText(LABEL, copy[0])
             own = clip
             cb.setPrimaryClip(clip)
         }
@@ -61,28 +61,16 @@ class ClipboardBridge(private val context: Context, private val session: NativeS
             val text = (0 until clip.itemCount)
                 .mapNotNull { clip.getItemAt(it).coerceToText(context)?.toString() }
                 .joinToString("\n")
-            if (text.isNotEmpty()) session.clipboard(text)
+            val html = if (clip.itemCount == 1) clip.getItemAt(0).htmlText.orEmpty() else ""
+            if (text.isNotEmpty()) session.clipboard(text, html)
             return
         }
         // Reading content URIs can take a while: off the main thread.
         io.execute {
-            val dir = File(context.cacheDir, "outgoing/${System.currentTimeMillis()}").apply { mkdirs() }
-            val paths = uris.mapIndexedNotNull { i, uri -> copyIn(uri, dir, i) }
-            if (paths.isNotEmpty()) session.files(paths.toTypedArray())
+            val paths = Files.copyIn(context, uris)
+            if (paths.isNotEmpty()) session.files(paths)
         }
     }
-
-    /** Copies one content URI into `dir` under its display name; its path, or null. */
-    private fun copyIn(uri: Uri, dir: File, index: Int): String? = runCatching {
-        val resolver = context.contentResolver
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        }?.replace('/', '_')?.takeIf { it.isNotBlank() } ?: "file-$index"
-        val target = File(dir, name)
-        resolver.openInputStream(uri)?.use { input -> target.outputStream().use { input.copyTo(it) } }
-            ?: return@runCatching null
-        target.absolutePath
-    }.onFailure { Log.w(TAG, "Could not read $uri", it) }.getOrNull()
 
     private fun regularFiles(f: File): List<File> =
         if (f.isDirectory) f.listFiles()?.sortedBy { it.name }?.flatMap { regularFiles(it) } ?: emptyList()

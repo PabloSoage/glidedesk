@@ -239,7 +239,7 @@ fn filetime(t: SystemTime) -> u64 {
 
 /// A fresh folder for the client's files; older ones are removed.
 pub fn new_download_dir() -> Result<PathBuf> {
-    let base = cache_dir().join("clipboard");
+    let base = crate::userfiles::cache()?;
     if let Ok(entries) = std::fs::read_dir(&base) {
         for e in entries.flatten() {
             let _ = std::fs::remove_dir_all(e.path());
@@ -252,16 +252,6 @@ pub fn new_download_dir() -> Result<PathBuf> {
     let dir = base.join(stamp.to_string());
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
-}
-
-fn cache_dir() -> PathBuf {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    base.unwrap_or_else(std::env::temp_dir).join("glidedesk")
 }
 
 /// `file://` URI of an absolute path.

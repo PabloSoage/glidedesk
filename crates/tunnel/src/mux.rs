@@ -118,6 +118,8 @@ struct Inner {
     side: Side,
     frames: mpsc::Sender<Frame>,
     slots: Mutex<Slots>,
+    /// Held from numbering a stream to queueing its OPEN: they must go out in order.
+    opening: Mutex<()>,
 }
 
 struct Slots {
@@ -175,6 +177,7 @@ impl Mux {
                 next: if side == Side::Client { 1 } else { 2 },
                 closed: false,
             }),
+            opening: Mutex::new(()),
         });
         let writer = tokio::spawn(write_frames(wr, frames_rx));
         let writer_abort = writer.abort_handle();
@@ -202,10 +205,20 @@ impl Mux {
     pub async fn open(&self, target: &Target) -> io::Result<Stream> {
         let payload = postcard::to_stdvec(target).map_err(io::Error::other)?;
         let (answer, answered) = oneshot::channel();
-        let (id, pieces, allowance, credit) = self.inner.register(None, Some(answer))?;
+        let place = self.inner.frames.reserve().await;
+        let place = place.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let (id, pieces, allowance, credit) = {
+            let _in_order = self.inner.opening.lock().unwrap();
+            let new = self.inner.register(None, Some(answer))?;
+            place.send(Frame {
+                kind: OPEN,
+                stream: new.0,
+                payload,
+            });
+            new
+        };
         // Until the stream exists, giving up must free its slot.
         let mut guard = Forget(Some((Arc::clone(&self.inner), id)));
-        self.inner.send(OPEN, id, payload).await?;
         match tokio::time::timeout(OPEN_TIMEOUT, answered).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(reason))) => {
@@ -679,6 +692,28 @@ mod tests {
         Target::Tcp {
             host: "example".into(),
             port: 80,
+        }
+    }
+
+    /// Their numbers have to reach the other side in order, whatever thread they come from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn streams_opened_at_the_same_time() {
+        let ((client, _ci), (_server, mut si)) = pair();
+        tokio::spawn(async move {
+            while let Some(inc) = si.recv().await {
+                tokio::spawn(inc.accept());
+            }
+        });
+        for _ in 0..50 {
+            let opens: Vec<_> = (0..64)
+                .map(|_| {
+                    let client = client.clone();
+                    tokio::spawn(async move { client.open(&target()).await.map(drop) })
+                })
+                .collect();
+            for o in opens {
+                o.await.unwrap().unwrap();
+            }
         }
     }
 

@@ -14,6 +14,7 @@ mod auth;
 mod capture;
 #[cfg(feature = "gnome")]
 mod clipboard;
+mod clipform;
 mod color;
 mod csc;
 #[cfg(target_os = "linux")]
@@ -40,12 +41,14 @@ mod pulse;
 mod rate;
 mod rdp;
 mod region;
+mod sendfiles;
 mod serve;
 mod sound;
 #[cfg(feature = "gnome")]
 mod vaimport;
 #[cfg(feature = "vulkan-video")]
 mod vkenc;
+mod userfiles;
 #[cfg(feature = "web")]
 mod web;
 #[cfg(target_os = "windows")]
@@ -64,6 +67,8 @@ mod winsession;
 mod winvdisplay;
 #[cfg(feature = "x11")]
 mod x11session;
+#[cfg(all(feature = "x11", not(target_os = "android")))]
+mod x11clip;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -276,6 +281,12 @@ enum Command {
         /// HTTP port; HTTPS goes 5 below, as in GameStream.
         #[arg(long, default_value_t = gamestream::HTTP_PORT)]
         port: u16,
+    },
+    /// Send files to the connected client: run it inside the session. They go to the
+    /// client's downloads folder.
+    Send {
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
     },
     /// Pair a Moonlight client with the running host: give the PIN the client shows. Without
     /// a PIN, lists the clients waiting.
@@ -555,6 +566,7 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Send { files } => sendfiles::send(files).await,
         Command::Pair {
             pin,
             device,

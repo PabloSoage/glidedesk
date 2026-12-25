@@ -28,6 +28,7 @@ use crate::forward::State;
 use crate::mux::{Incoming, Mux, Target, UsbDevice};
 
 /// How often a device that is not plugged in is looked for.
+#[cfg(not(target_os = "android"))]
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// A USB device of this computer.

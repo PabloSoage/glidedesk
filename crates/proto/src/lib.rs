@@ -5,6 +5,7 @@
 //! - Media over UDP on the same port: every datagram is sealed with ChaCha20-Poly1305
 //!   ([`crypto`]); video frames are split into shards with Reed-Solomon parity ([`fec`]).
 
+pub mod clip;
 pub mod crypto;
 pub mod fec;
 pub mod files;
@@ -29,7 +30,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 ///   says what the server set up, [`ServerMsg::MonitorSize`]; the video of the monitors
 ///   after the first comes in [`fec::VIDEO2`] packets and is acknowledged with
 ///   [`ClientMsg::MonitorVideo`].
-/// - 7: a second connection for forwarded ports and devices ([`ClientMsg::Attach`]).
+/// - 7: a second connection for forwarded ports and devices ([`ClientMsg::Attach`]);
+///   formatted text and pictures on the clipboard ([`clip`]: `Clip` both ways); files sent
+///   on purpose ([`files`]: `Send`, `Received` both ways).
 ///
 /// A client learns the server's version from the login itself: a server refuses versions it
 /// does not know, and the client then retries with the newest one the refusal names (so the
@@ -177,6 +180,25 @@ pub enum ClientMsg {
     /// the connection speaks `glidedesk_tunnel::mux`, and it ends with the session. Only
     /// over a post-quantum key exchange ([`tls::is_post_quantum`]).
     Attach { token: [u8; 16] },
+    /// (Version 7.) Part of what the client copied, when it is more than text ([`clip`]).
+    Clip(ClipPart),
+    /// (Version 7.) Files for the server's downloads folder, read like those of
+    /// [`ClientMsg::Files`] (the ids are shared); the server answers with
+    /// [`ServerMsg::Received`].
+    Send { id: u32, entries: Vec<FileEntry> },
+    /// (Version 7.) How a [`ServerMsg::Send`] ended.
+    Received { id: u32, error: Option<String> },
+}
+
+/// Part of a copy ([`clip`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipPart {
+    /// Different for each copy.
+    pub id: u32,
+    pub form: clip::Form,
+    pub data: Vec<u8>,
+    /// The copy is complete with this part.
+    pub last: bool,
 }
 
 /// One copied file or folder ([`files`]).
@@ -275,6 +297,13 @@ pub enum ServerMsg {
     },
     /// (Version 7.) The answer to [`ClientMsg::Attach`]: what this server forwards.
     Attached { ports: bool, usb: bool },
+    /// (Version 7.) Part of what was copied in the session, when it is more than text
+    /// ([`clip`]).
+    Clip(ClipPart),
+    /// (Version 7.) Files for the client's downloads folder, as [`ClientMsg::Send`].
+    Send { id: u32, entries: Vec<FileEntry> },
+    /// (Version 7.) How a [`ClientMsg::Send`] ended.
+    Received { id: u32, error: Option<String> },
 }
 
 #[derive(Debug, thiserror::Error)]

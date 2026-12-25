@@ -279,6 +279,8 @@ fn trust_for(a: &Args, host: &str, port: u16) -> Result<Trust, String> {
     }))
 }
 
+/// News stay this long in the title bar.
+const NOTICE_TIME: Duration = Duration::from_secs(6);
 /// Wait this long after the last window resize before asking the server for the new size
 /// (each change rebuilds the encoder and starts with an IDR).
 const RESIZE_SETTLE: Duration = Duration::from_millis(250);
@@ -310,6 +312,11 @@ struct App {
     pressed: HashSet<(u8, bool)>,
     cursor: Option<CustomCursor>,
     clipboard: Option<clip::Clipboard>,
+    /// What the title bar says besides the host: a poor link, and news for some seconds.
+    warning: Option<String>,
+    notice: Option<(String, Instant)>,
+    /// Files dropped on the window, to send.
+    dropped: Vec<std::path::PathBuf>,
     _audio: Option<cpal::Stream>,
     runtime: tokio::runtime::Runtime,
     stats: (u32, Duration, Instant),
@@ -531,7 +538,9 @@ impl App {
         )));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         if !self.args.rdp && !self.args.no_clipboard {
-            self.clipboard = Some(clip::Clipboard::start(tx.clone()));
+            self.clipboard = clip::Clipboard::start(tx.clone())
+                .map_err(|e| warn!(e, "The clipboard is not shared"))
+                .ok();
         }
         self.input = Some(tx);
         let a = self.args.clone();
@@ -607,6 +616,7 @@ impl App {
                     monitors,
                     forwards,
                     usb,
+                    downloads: platform::downloads(),
                 };
                 glidedesk_client::native::run(opts, sink, rx)
                     .await
@@ -616,6 +626,18 @@ impl App {
                 Ok(()) => "Session ended".into(),
                 Err(e) => format!("{e:#}"),
             }));
+        });
+    }
+
+    /// In the title bar: visible in a window, and in the task bar when full screen. The log
+    /// has it all too.
+    fn set_title(&self) {
+        let Some(win) = &self.window else { return };
+        let host = self.args.host.as_deref().unwrap_or_default();
+        let says = self.notice.as_ref().map(|n| &n.0).or(self.warning.as_ref());
+        win.set_title(&match says {
+            Some(s) => format!("glidedesk - {host} ({s})"),
+            None => format!("glidedesk - {host}"),
         });
     }
 
@@ -809,9 +831,9 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
             }
-            Event::Clipboard(text) => {
+            Event::Clipboard(content) => {
                 if let Some(c) = &self.clipboard {
-                    c.remote(text);
+                    c.remote(content);
                 }
             }
             Event::Files(paths) => {
@@ -820,15 +842,12 @@ impl ApplicationHandler<Event> for App {
                 }
             }
             Event::LinkWarning(warning) => {
-                // In the title bar: visible in a window, and in the task bar when full
-                // screen. The log has it too (the session logs every change).
-                if let Some(win) = &self.window {
-                    let host = self.args.host.as_deref().unwrap_or_default();
-                    win.set_title(&match warning {
-                        Some(w) => format!("glidedesk - {host} ({w})"),
-                        None => format!("glidedesk - {host}"),
-                    });
-                }
+                self.warning = warning;
+                self.set_title();
+            }
+            Event::Notice(text) => {
+                self.notice = Some((text, Instant::now() + NOTICE_TIME));
+                self.set_title();
             }
             Event::Ended(reason) => {
                 if reason.contains("wrong user name or password")
@@ -995,6 +1014,7 @@ impl ApplicationHandler<Event> for App {
                     r.draw(None);
                 }
             }
+            WindowEvent::DroppedFile(path) if !self.args.rdp => self.dropped.push(path),
             WindowEvent::Focused(false) => self.release_all(),
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some((x, y)) = self.to_desktop(screen, position.x, position.y) {
@@ -1069,6 +1089,21 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        // Files dropped together come one by one, and then this.
+        if !self.dropped.is_empty() {
+            let files = std::mem::take(&mut self.dropped);
+            self.send(Input::SendFiles(files));
+        }
+        let mut wake: Option<Instant> = None;
+        let mut by = |at: Instant| wake = Some(wake.map_or(at, |w| w.min(at)));
+        if let Some((_, until)) = self.notice {
+            if Instant::now() >= until {
+                self.notice = None;
+                self.set_title();
+            } else {
+                by(until);
+            }
+        }
         if let Some((size, at)) = self.pending_resize {
             if at.elapsed() >= RESIZE_SETTLE {
                 self.pending_resize = None;
@@ -1077,8 +1112,7 @@ impl ApplicationHandler<Event> for App {
                     height: size.height.max(200) & !1,
                 });
             } else {
-                el.set_control_flow(ControlFlow::WaitUntil(at + RESIZE_SETTLE));
-                return;
+                by(at + RESIZE_SETTLE);
             }
         }
         // What the ports window shows changes by itself.
@@ -1087,10 +1121,9 @@ impl ApplicationHandler<Event> for App {
                 self.ports_drawn = Instant::now();
                 p.window.request_redraw();
             }
-            el.set_control_flow(ControlFlow::WaitUntil(self.ports_drawn + PORTS_REFRESH));
-            return;
+            by(self.ports_drawn + PORTS_REFRESH);
         }
-        el.set_control_flow(ControlFlow::Wait);
+        el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -1174,6 +1207,9 @@ fn main() -> Result<()> {
         pressed: HashSet::new(),
         cursor: None,
         clipboard: None,
+        warning: None,
+        notice: None,
+        dropped: Vec::new(),
         _audio: None,
         runtime: tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

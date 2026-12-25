@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+use glidedesk_proto::clip::{self, Content};
 use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
+use glidedesk_proto::files::Purpose;
 use glidedesk_proto::limit::{Gate, LOGIN_TIME, Pending};
 use glidedesk_proto::{
     ClientMsg, Codec as WireCodec, Cursor, InputEvent, ServerMsg, VideoMsg, fec, files, link,
@@ -37,6 +39,7 @@ use crate::frame::CursorEvent;
 use crate::input::InputForwarder;
 use crate::pipeline::{self, Mode, Output, Prepared};
 use crate::rate::DelayMeter;
+use crate::userfiles::{self, as_user};
 
 // Parity per video block and the pacing of large frames follow the link: see
 // `glidedesk_proto::link` (clients from version 4 report their losses; older ones get the
@@ -348,11 +351,11 @@ impl pipeline::MonitorOutputs for NativeMonitors {
 
 /// Clipboard of the session, as the native front end uses it: text, and files (protocol
 /// version 4) where the session supports them.
-pub trait TextClipboard: Send + Sync {
-    /// The client copied `text`.
-    fn set(&self, text: String);
-    /// Text copied in the session.
-    fn subscribe(&self) -> broadcast::Receiver<String>;
+pub trait SessionClipboard: Send + Sync {
+    /// The client copied this.
+    fn set(&self, content: Content);
+    /// What is copied in the session, other than files.
+    fn subscribe(&self) -> broadcast::Receiver<Arc<Content>>;
     /// The client copied files, now fetched to these local paths: the session's next paste
     /// gets them.
     fn set_files(&self, _paths: Vec<std::path::PathBuf>) {}
@@ -361,20 +364,6 @@ pub trait TextClipboard: Send + Sync {
         None
     }
 }
-
-/// Where the client's copied files are fetched to (one fresh folder per copy).
-fn files_cache() -> std::path::PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("glidedesk")
-        .join("clipboard")
-}
-
-/// Copies larger than this are not fetched (the copy is not offered for pasting).
-const FILES_LIMIT: u64 = 4 << 30;
 
 // ---------------------------------------------------------------------------------------
 // Server
@@ -389,7 +378,9 @@ pub struct Front {
     pub cursor: watch::Receiver<Option<CursorEvent>>,
     pub audio: Option<broadcast::Sender<Vec<u8>>>,
     pub input: InputForwarder,
-    pub clipboard: Option<Arc<dyn TextClipboard>>,
+    pub clipboard: Option<Arc<dyn SessionClipboard>>,
+    /// Files sent from inside the session.
+    pub jobs: crate::sendfiles::Jobs,
     pub auth_limiter: Arc<crate::auth::RateLimiter>,
     /// Apps clients can open (protocol version 3).
     pub apps: Arc<crate::apps::Runner>,
@@ -874,9 +865,11 @@ where
         .as_ref()
         .filter(|_| version >= 4)
         .and_then(|c| c.subscribe_files());
-    // The offer on the table and its number.
-    type Offered = Option<(u32, Arc<files::Offer>)>;
-    let offered: Arc<Mutex<Offered>> = Arc::default();
+    // Files sent from inside the session (`glidedesk-host send`).
+    let mut jobs = front.jobs.subscribe();
+    // Our files the client may read, and who waits to know that it has them.
+    type Waiting = HashMap<u32, Arc<crate::sendfiles::Job>>;
+    let offered: Arc<Mutex<(files::Offers, Waiting)>> = Arc::default();
     let offering = Arc::clone(&offered);
     let opened: Arc<Mutex<Option<String>>> = Arc::default();
     let mut app_exits = front.apps.subscribe();
@@ -885,8 +878,10 @@ where
     let mut layout = shared.session.layout.subscribe();
     let asked_layout = Arc::new(AtomicBool::new(false));
     let wants_layout = Arc::clone(&asked_layout);
+    // Weak: the queue ends with the connection, not with the writer.
+    let queue = ctl_tx.downgrade();
     let writer = tokio::spawn(async move {
-        let mut next_id = 0u32;
+        let mut copies = 0u32;
         loop {
             let msg = tokio::select! {
                 m = ctl_rx.recv() => match m { Some(m) => m, None => break },
@@ -898,19 +893,39 @@ where
                 }
                 f = async { match session_files.as_mut() { Some(f) => f.recv().await, None => std::future::pending().await } } => match f {
                     Ok(paths) => {
-                        let offer = match tokio::task::spawn_blocking(move || files::Offer::new(&paths)).await {
-                            Ok(Ok(o)) => o,
-                            Ok(Err(e)) => { warn!(%e, "Cannot offer the copied files"); continue }
-                            Err(_) => continue,
+                        let offer = match offer(paths).await {
+                            Ok(o) => o,
+                            Err(e) => { warn!(%e, "Cannot offer the copied files"); continue }
                         };
-                        next_id = next_id.wrapping_add(1);
                         let entries = offer.entries.clone();
                         debug!(files = entries.len(), bytes = offer.bytes(), "Offering the session's files");
-                        *offering.lock().unwrap() = Some((next_id, Arc::new(offer)));
-                        ServerMsg::Files { id: next_id, entries }
+                        let id = offering.lock().unwrap().0.add(Purpose::Paste, offer);
+                        ServerMsg::Files { id, entries }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => { session_files = None; continue }
+                },
+                j = jobs.recv() => match j {
+                    Ok(job) if version < 7 => {
+                        let _ = job.done.send(Err("the client is too old to take files".into()));
+                        continue;
+                    }
+                    Ok(job) => match offer(job.paths.clone()).await {
+                        Ok(offer) => {
+                            let entries = offer.entries.clone();
+                            info!(files = entries.len(), bytes = offer.bytes(), "Sending files to the client");
+                            let mut o = offering.lock().unwrap();
+                            let id = o.0.add(Purpose::Keep, offer);
+                            o.1.insert(id, job);
+                            ServerMsg::Send { id, entries }
+                        }
+                        Err(e) => {
+                            let _ = job.done.send(Err(e.to_string()));
+                            continue;
+                        }
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 },
                 e = app_exits.recv() => match e {
                     Ok(e) if watched.lock().unwrap().as_deref() == Some(e.name.as_str()) => {
@@ -920,7 +935,22 @@ where
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 t = async { match clip.as_mut() { Some(c) => c.recv().await, None => std::future::pending().await } } => match t {
-                    Ok(text) => ServerMsg::Clipboard(text),
+                    Ok(c) if version >= 7 && !c.is_plain() => {
+                        copies = copies.wrapping_add(1);
+                        // Through the queue, so that the rest goes in between.
+                        match (Content::clone(&c).into_parts(copies), queue.upgrade()) {
+                            (Some(parts), Some(q)) => parts.for_each(|p| {
+                                let _ = q.send(ServerMsg::Clip(p));
+                            }),
+                            (None, _) => warn!("What was copied is too large to send"),
+                            (_, None) => {}
+                        }
+                        continue;
+                    }
+                    Ok(c) => match &c.text {
+                        Some(text) => ServerMsg::Clipboard(text.clone()),
+                        None => continue,
+                    },
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => { clip = None; continue }
                 },
@@ -942,8 +972,9 @@ where
 
     let mut input = front.input.clone();
     let mut pos = (0u16, 0u16);
-    // The client's copied files being fetched.
-    let mut download: Option<files::Download> = None;
+    // The client's files being fetched.
+    let mut downloads = Fetching::default();
+    let mut copied = clip::Assembly::default();
     let result = loop {
         let msg: ClientMsg = match glidedesk_proto::read_msg(&mut rd).await {
             Ok(m) => m,
@@ -991,7 +1022,12 @@ where
             }
             ClientMsg::Clipboard(text) => {
                 if let Some(c) = &front.clipboard {
-                    c.set(text);
+                    c.set(Content::text(text));
+                }
+            }
+            ClientMsg::Clip(part) => {
+                if let (Some(c), Some(content)) = (&front.clipboard, copied.push(part)) {
+                    c.set(content);
                 }
             }
             ClientMsg::OpenApp(name) => {
@@ -1018,68 +1054,40 @@ where
                 *shared.loss.lock().unwrap() = Some(sample.fraction());
             }
             ClientMsg::Files { id, entries } => {
-                download = None;
-                let Some(clipboard) = &front.clipboard else {
-                    continue;
-                };
-                let bytes = files::total(&entries);
-                if bytes > FILES_LIMIT {
-                    warn!(bytes, "The client's copied files are too large to fetch");
-                    continue;
+                if front.clipboard.is_some() {
+                    let step = as_user(|| {
+                        Ok(downloads.0.start(Purpose::Paste, id, entries, &userfiles::cache()?))
+                    });
+                    after(step, &ctl_tx, front);
                 }
-                match files::new_folder(&files_cache())
-                    .and_then(|dir| files::Download::new(&dir, id, entries))
-                {
-                    Ok(d) => {
-                        info!(%peer, bytes, "Fetching the client's copied files");
-                        download = Some(d);
-                        step_download(&mut download, &ctl_tx, clipboard.as_ref());
-                    }
-                    Err(e) => warn!(%e, "Cannot take the client's files"),
-                }
+            }
+            ClientMsg::Send { id, entries } => {
+                info!(%peer, bytes = files::total(&entries), "The client sends files");
+                let step = as_user(|| {
+                    Ok(downloads.0.start(Purpose::Keep, id, entries, &userfiles::downloads()?))
+                });
+                let step = step.or_else(|error| {
+                    Ok(files::Step::Failed { id, purpose: Purpose::Keep, error })
+                });
+                after(step, &ctl_tx, front);
             }
             ClientMsg::FileData(data) => {
-                let Some(clipboard) = &front.clipboard else {
-                    continue;
-                };
-                let Some(d) = download.as_mut().filter(|d| d.id == data.id) else {
-                    continue;
-                };
-                let r = match &data.error {
-                    Some(e) => Err(std::io::Error::other(e.clone())),
-                    None => d.on_data(data.index, data.offset, &data.data),
-                };
-                if let Err(e) = r {
-                    warn!(%e, "Fetching the client's files failed");
-                    download = None;
-                    continue;
+                after(as_user(|| Ok(downloads.0.on_data(&data))), &ctl_tx, front);
+            }
+            ClientMsg::Received { id, error } => {
+                let mut o = offered.lock().unwrap();
+                o.0.remove(id);
+                if let Some(job) = o.1.remove(&id) {
+                    let _ = job.done.send(error.map_or(Ok(()), Err));
                 }
-                step_download(&mut download, &ctl_tx, clipboard.as_ref());
             }
             ClientMsg::FileRead(r) => {
-                let offer = offered
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .filter(|(id, _)| *id == r.id)
-                    .map(|(_, o)| Arc::clone(o));
+                let offer = offered.lock().unwrap().0.get(r.id);
                 let ctl = ctl_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = match offer {
-                        Some(o) => o.read(r.index, r.offset, r.len),
-                        None => Err(std::io::Error::other("the files are no longer copied")),
-                    };
-                    let (data, error) = match result {
-                        Ok(d) => (d, None),
-                        Err(e) => (Vec::new(), Some(e.to_string())),
-                    };
-                    let _ = ctl.send(ServerMsg::FileData(glidedesk_proto::FileData {
-                        id: r.id,
-                        index: r.index,
-                        offset: r.offset,
-                        data,
-                        error,
-                    }));
+                    if let Ok(data) = as_user(|| Ok(files::answer(offer.as_deref(), &r))) {
+                        let _ = ctl.send(ServerMsg::FileData(data));
+                    }
                 });
             }
             ClientMsg::Formats { yuv444 } => {
@@ -1162,33 +1170,61 @@ fn on_video(shared: &Shared, monitor: u8, msg: VideoMsg) {
     }
 }
 
-/// Asks the client for the next range of its files; once they have all arrived, puts them
-/// on the session's clipboard.
-fn step_download(
-    download: &mut Option<files::Download>,
+/// Reads what is in these files and folders, as the session's user.
+async fn offer(paths: Vec<std::path::PathBuf>) -> std::io::Result<files::Offer> {
+    tokio::task::spawn_blocking(move || as_user(|| files::Offer::new(&paths)))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
+/// Downloads that are given up as the session's user too.
+#[derive(Default)]
+struct Fetching(files::Downloads);
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        let _ = as_user(|| {
+            drop(std::mem::take(&mut self.0));
+            Ok(())
+        });
+    }
+}
+
+/// Goes on with a transfer from the client: asks for the next range of its files; once they
+/// have all arrived, puts them on the session's clipboard, or tells it that they are in the
+/// downloads folder.
+fn after(
+    step: std::io::Result<files::Step>,
     ctl: &mpsc::UnboundedSender<ServerMsg>,
-    clipboard: &dyn TextClipboard,
+    front: &Front,
 ) {
-    let Some(d) = download.as_mut() else { return };
-    match d.next_request() {
-        Ok(Some((index, offset, len))) => {
-            let _ = ctl.send(ServerMsg::FileRead(glidedesk_proto::FileRead {
-                id: d.id,
-                index,
-                offset,
-                len,
-            }));
+    match step {
+        Ok(files::Step::Read(r)) => {
+            let _ = ctl.send(ServerMsg::FileRead(r));
         }
-        Ok(None) if d.done() => {
-            info!(bytes = d.bytes, "The client's files are here");
-            clipboard.set_files(d.top_paths());
-            *download = None;
+        Ok(files::Step::Done {
+            id,
+            purpose,
+            paths,
+            bytes,
+        }) => {
+            info!(bytes, ?purpose, "The client's files are here");
+            if purpose == Purpose::Keep {
+                let _ = ctl.send(ServerMsg::Received { id, error: None });
+                crate::sendfiles::tell(&paths);
+            } else if let Some(c) = &front.clipboard {
+                c.set_files(paths);
+            }
         }
-        Ok(None) => {}
-        Err(e) => {
-            warn!(%e, "Fetching the client's files failed");
-            *download = None;
+        Ok(files::Step::Failed { id, purpose, error }) => {
+            warn!(%error, "Fetching the client's files failed");
+            if purpose == Purpose::Keep {
+                let error = Some(error.to_string());
+                let _ = ctl.send(ServerMsg::Received { id, error });
+            }
         }
+        Ok(files::Step::Nothing) => {}
+        Err(e) => warn!(%e, "Cannot take the client's files"),
     }
 }
 
