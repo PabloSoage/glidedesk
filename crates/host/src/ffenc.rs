@@ -135,6 +135,9 @@ impl FfEncoder {
                 force_idr: true,
                 idr_on_request: true,
             };
+            if this.ctx.is_null() || this.sw_frame.is_null() || this.pkt.is_null() {
+                bail!("out of memory");
+            }
             let c = &mut *this.ctx;
             c.width = cfg.width as i32;
             c.height = cfg.height as i32;
@@ -271,6 +274,9 @@ impl FfEncoder {
             check(ff::av_frame_get_buffer(this.sw_frame, 0), "frame buffer")?;
             if kind == Kind::Vaapi || frames.is_some() {
                 this.hw_frame = ff::av_frame_alloc();
+                if this.hw_frame.is_null() {
+                    bail!("out of memory");
+                }
             }
             info!(encoder = name, ?cfg, "FFmpeg encoder ready");
             Ok(this)
