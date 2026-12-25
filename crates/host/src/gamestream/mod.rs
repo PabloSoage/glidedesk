@@ -10,7 +10,7 @@
 //! - `/launch`, `/resume` and `/cancel`, the RTSP handshake ([`rtsp`]), video ([`stream`])
 //!   audio ([`audio`]) and the control stream ([`control`]).
 //!
-//! Not yet: surround sound, gamepads, touch and pen, encrypted video.
+//! Not yet: pen.
 
 pub mod audio;
 pub mod control;

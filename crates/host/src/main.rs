@@ -77,6 +77,27 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing::info;
 
+/// Opens a library of the graphics driver. On Windows from System32 only, never one left next
+/// to the program (which people run from their downloads folder).
+///
+/// # Safety
+///
+/// As [`libloading::Library::new`]: the library's initialisers run.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+unsafe fn driver_library(name: &str) -> Result<libloading::Library, libloading::Error> {
+    #[cfg(target_os = "windows")]
+    {
+        use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
+        // SAFETY: the caller's.
+        unsafe { Library::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map(Into::into)
+    }
+    #[cfg(not(target_os = "windows"))]
+    // SAFETY: the caller's.
+    unsafe {
+        libloading::Library::new(name)
+    }
+}
+
 /// What logins are checked against (`--auth`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum AuthMode {

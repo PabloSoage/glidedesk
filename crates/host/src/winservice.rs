@@ -50,6 +50,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_WRITE,
     FILE_SHARE_READ,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -76,6 +77,9 @@ use windows::Win32::System::Threading::{
     GetExitCodeProcess, HIGH_PRIORITY_CLASS, INFINITE, OpenProcessToken, PROCESS_INFORMATION,
     ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, SetEvent, TerminateProcess,
     WaitForMultipleObjects, WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
@@ -256,6 +260,47 @@ fn open_service(scm: &Owned<SC_HANDLE>) -> windows::core::Result<Owned<SC_HANDLE
     Ok(unsafe { Owned::new(s) })
 }
 
+/// Where the service's program lives: only administrators can write there. Run from the
+/// folder it was downloaded to, any program of the user could replace it and be SYSTEM.
+fn program_path() -> Result<PathBuf> {
+    // Not from the environment, which the user can change.
+    // SAFETY: a known folder's id; the returned string is freed below.
+    let folder = unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG(0), None)
+            .context("finding the Program Files folder")?;
+        let folder = p.to_string();
+        CoTaskMemFree(Some(p.0.cast_const().cast()));
+        folder.context("the Program Files folder's name")?
+    };
+    Ok(Path::new(&folder)
+        .join("glidedesk")
+        .join("glidedesk-host.exe"))
+}
+
+/// Copies this program to [`program_path`] (unless it is the one running).
+fn install_program() -> Result<PathBuf> {
+    let from = std::env::current_exe().context("finding this program")?;
+    let to = program_path()?;
+    if to.canonicalize().ok() == from.canonicalize().ok() {
+        return Ok(to);
+    }
+    if let Some(folder) = to.parent() {
+        std::fs::create_dir_all(folder)
+            .with_context(|| format!("creating {}", folder.display()))?;
+    }
+    // The host the service started may take a moment to go.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::copy(&from, &to) {
+            Ok(_) => return Ok(to),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => return Err(e).with_context(|| format!("writing {}", to.display())),
+        }
+    }
+}
+
 /// Registers the service (or updates it), saves the arguments and starts it.
 pub fn install(args: &[String]) -> Result<()> {
     let text = args_file(args)?;
@@ -265,9 +310,13 @@ pub fn install(args: &[String]) -> Result<()> {
         .write_all(text.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
 
-    let exe = std::env::current_exe().context("finding this program")?;
-    let command = wide(&format!("\"{}\" service run", exe.display()));
     let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
+    // An installed one stops first: its program is about to be replaced.
+    if let Ok(s) = open_service(&scm) {
+        stop(&s)?;
+    }
+    let exe = install_program()?;
+    let command = wide(&format!("\"{}\" service run", exe.display()));
     // SAFETY: live handle; the strings are NUL-terminated and outlive the call. No account
     // name: LocalSystem.
     let created = unsafe {
@@ -292,7 +341,7 @@ pub fn install(args: &[String]) -> Result<()> {
         Ok(s) => unsafe { Owned::new(s) },
         Err(e) if e.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
             let s = open_service(&scm).context("opening the installed service")?;
-            // The program may have moved; it is restarted below with the new arguments.
+            // The program may have moved (before 0.7 it ran from wherever it was).
             // SAFETY: live handle; strings as above.
             unsafe {
                 ChangeServiceConfigW(
@@ -310,7 +359,6 @@ pub fn install(args: &[String]) -> Result<()> {
                 )
             }
             .context("updating the service")?;
-            stop(&s)?;
             s
         }
         Err(e) => return Err(e).context("creating the service"),
@@ -319,7 +367,8 @@ pub fn install(args: &[String]) -> Result<()> {
     // SAFETY: live handle; no arguments.
     unsafe { StartServiceW(*service, None) }.context("starting the service")?;
     println!(
-        "Service installed and started; it logs to {}.",
+        "Service installed as {} and started; it logs to {}.",
+        exe.display(),
         data_dir().join("host.log").display()
     );
     Ok(())
@@ -398,6 +447,14 @@ pub fn uninstall() -> Result<()> {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!(%e, "Removing the service's arguments"),
+    }
+    // Its program too, unless that is what is running now.
+    let program = program_path()?;
+    if program.exists() && std::fs::remove_file(&program).is_err() {
+        println!("Delete {} by hand.", program.display());
+    } else if let Some(folder) = program.parent() {
+        // Only if nothing else is in it.
+        let _ = std::fs::remove_dir(folder);
     }
     println!("Service removed.");
     Ok(())

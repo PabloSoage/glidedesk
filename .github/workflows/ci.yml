@@ -1,0 +1,105 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '23 6 * * 2'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# What a job needs beyond reading the code it says itself.
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # FFmpeg 8 and PipeWire as the README asks for.
+    container: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential cmake nasm pkg-config \
+            clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavfilter-dev libavutil-dev \
+            libssl-dev libasound2-dev libpam0g-dev libx11-dev libxkbcommon-dev libwayland-dev
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: >
+          cargo clippy --locked -p glidedesk-host -p glidedesk-tunnel -p glidedesk-client -p glidedesk-desktop
+          -p glidedesk-x11 --features glidedesk-host/x11 --all-targets -- -D warnings
+      - run: >
+          cargo test --locked --no-fail-fast -p glidedesk-proto -p glidedesk-tunnel -p glidedesk-client
+          -p glidedesk-desktop -p glidedesk-host --features glidedesk-host/x11
+
+  # What needs neither FFmpeg nor a GPU.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked -p glidedesk-proto -p glidedesk-tunnel -p glidedesk-client --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast -p glidedesk-proto -p glidedesk-tunnel -p glidedesk-client
+
+  # The Kotlin side: the Rust core is not built for it.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+      - run: ./gradlew :app:testDebugUnitTest --no-daemon
+        working-directory: android
+
+  # Known vulnerabilities, yanked versions, licences and where the crates come from (deny.toml).
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check --hide-inclusion-graph
+
+  # Everything that reads bytes from the other side (fuzz/), some minutes a week.
+  fuzz:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [control, udp, tunnel, usb, clipboard]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-fuzz
+      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -max_len=8192

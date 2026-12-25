@@ -72,7 +72,12 @@ impl Encoder {
         };
         // SAFETY: the NVIDIA driver's library; the symbol has the header's type.
         let lib = unsafe {
-            let lib = libloading::Library::new("nvEncodeAPI64.dll")
+            // From System32 only: never one left next to the program.
+            let lib = libloading::os::windows::Library::load_with_flags(
+                "nvEncodeAPI64.dll",
+                libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .map(libloading::Library::from)
                 .context("loading nvEncodeAPI64.dll (NVIDIA driver)")?;
             let create: libloading::Symbol<nv::PFN_NvEncodeAPICreateInstance> =
                 lib.get(b"NvEncodeAPICreateInstance\0")?;

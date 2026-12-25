@@ -54,7 +54,7 @@ impl Api {
         let lib_name = "nvEncodeAPI64.dll";
         #[cfg(not(target_os = "windows"))]
         let lib_name = "libnvidia-encode.so.1";
-        let lib = unsafe { libloading::Library::new(lib_name) }
+        let lib = unsafe { crate::driver_library(lib_name) }
             .with_context(|| format!("loading {lib_name} (NVIDIA driver)"))?;
         let mut f = nv::NV_ENCODE_API_FUNCTION_LIST {
             version: nv::NV_ENCODE_API_FUNCTION_LIST_VER,

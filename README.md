@@ -22,13 +22,19 @@ A remote desktop for Linux that aims to feel like Windows RDP, or better:
   - **Any web browser** (port 3390): open `https://<server>:3390`, log in, done. WebRTC
     carries the same hardware-encoded video (HEVC where the browser decodes it, else H.264),
     Opus sound, and the input; WebRTC's congestion control sets the bitrate.
+- **Ports, USB devices, clipboard and files** go through the same encrypted session: forward
+  ports either way as `ssh -L`/`-R`, plug a USB device of the client into the server as in a
+  virtual machine, copy text, pictures and files, or drop files on the window
+  ([below](#ports-usb-devices-and-files)).
+- **Encrypted throughout**, with post-quantum key agreement in the native protocol
+  ([Security](#security)).
 - **VR** (preview, Windows): play SteamVR games rendered on this PC with a Valve Index plugged
   into another one ([below](#vr-the-games-on-one-pc-the-headset-on-another-preview)).
 - **No fixed bandwidth**: frames are encoded at a constant quality, so a still desktop costs
   almost nothing; only the ceiling a frame may reach follows the link, from the measured
   delay (it drops as soon as frames queue, and climbs back while the link is clean).
 
-**Status: v0.5, usable; still young.** The Linux server is tested on Ubuntu 24.04 (GNOME 46)
+**Status: usable; still young.** The Linux server is tested on Ubuntu 24.04 (GNOME 46)
 and 26.04 (GNOME 50) with NVIDIA GPUs (VA-API encoding on AMD and Intel through WSL only). The
 clients run on Windows, Linux, Android and Termux, plus anything with Moonlight or a browser.
 The Windows server is a preview (see below).
@@ -161,8 +167,9 @@ of every server and client follow below.
 | Decoding | the client's | on the GPU (D3D11VA on Windows, VA-API or NVDEC on Linux, MediaCodec on Android) | the browser's (GPU where available) |
 | Refresh rate | the server's (`--refresh`, default 120) | the client's screen (60, 120, 144 Hz...) | the server's |
 | Desktop follows the window | FreeRDP: yes. `mstsc`: not yet | yes | yes |
-| Sound | yes | yes (desktop and Termux clients) | yes (Opus) |
-| Clipboard | text and files | text (desktop client) | not yet |
+| Sound | yes | yes | yes (Opus) |
+| Clipboard | text, formatted text, pictures and files | the same (desktop and Android clients) | text |
+| Forwarded ports, USB devices | no | yes (desktop client; USB on Android too) | no |
 | Local drives and printers | not yet (see below) | no | no |
 | Pointer | drawn by the client | drawn by the client | drawn by the browser |
 
@@ -230,6 +237,8 @@ Useful options of `serve` (`--help` lists them all):
 | `--yuv444` | off | HEVC 4:4:4 for native clients started with `--yuv444` (NVENC on a GPU that encodes it; others get 4:2:0) |
 | `--x11 :0` | | serve an existing X11 display instead of a GNOME session (see Termux below) |
 | `--gamestream` | off | also answer Moonlight clients (see below) |
+| `--usb` | off | let native clients plug their USB devices in ([below](#ports-usb-devices-and-files)) |
+| `--no-port-forward`, `--forward-public` | | refuse forwarded ports; or let `-R` listen on the network too, not only on loopback |
 
 The TLS certificate is self-signed, created in `~/.config/glidedesk/` on first start.
 
@@ -290,10 +299,8 @@ Paired clients see the apps from `apps.conf` (plus **Desktop**) and can stream t
 H.264 or HEVC at the resolution, frame rate and bitrate chosen in Moonlight, stereo, 5.1 or 7.1
 sound, keyboard and mouse. Streaming also uses 48010/tcp (RTSP), 47998/udp (video), 47999/udp
 (control and input) and 48000/udp (sound). Video carries 20% Reed-Solomon parity, as Sunshine's,
-so lost packets are rebuilt on Wi-Fi. Input and sound are always encrypted; video is encrypted
-when the client wants it (Moonlight on a PC with AES instructions always does) and always for
-clients outside private networks (anything but 10/8, 172.16/12, 192.168/16, 100.64/10, IPv6
-fc00::/7 and link-local). On GNOME the session's sound output is 7.1, so games and players can
+so lost packets are rebuilt on Wi-Fi. Input, sound and video are encrypted
+(video only by clients that can: Moonlight from 2024 on). On GNOME the session's sound output is 7.1, so games and players can
 send surround; RDP and browsers get it mixed down to stereo.
 
 Each controller on the client becomes a virtual Xbox 360 pad in the session, with rumble going
@@ -339,7 +346,8 @@ cp pam.d/* /etc/pam.d/                        # Fedora, Arch: see the files
 systemctl daemon-reload && systemctl enable --now glidedesk
 ```
 
-To remove it: `systemctl disable --now glidedesk`, then delete those files.
+To remove it: `systemctl disable --now glidedesk`, then delete those files. With `--usb`
+(`systemctl edit glidedesk`) users can plug in the USB devices of their own computer.
 
 The daemon listens on 3391 (TCP and UDP) and checks passwords through PAM; system accounts
 (below uid 1000) and root cannot log in. A session runs as
@@ -420,6 +428,45 @@ a different certificate is refused until it is forgotten (the **Advanced** tab o
 connection window). `--fingerprint <hex>` pins one without asking. To read it on the server:
 `openssl x509 -in ~/.config/glidedesk/cert.pem -outform der | sha256sum`.
 
+### Ports, USB devices and files
+
+With the native protocol. Ports and devices can be given on the command line, saved in a
+`.glidedesk` file, or added and removed during the session in the **Ports and USB** window
+(window menu, right click on the title bar), which also shows what is using them.
+
+```sh
+glidedesk <server> --user <user> -L 8080              # the server's port 8080, here
+glidedesk <server> --user <user> -L 5432:db.lan:5432  # a machine the server can reach
+glidedesk <server> --user <user> -R 3000              # this computer's port 3000, there
+glidedesk <server> --user <user> --usb 1-4            # a USB device: bus-port or vendor:product
+```
+
+They listen on loopback unless an address is given, and share one connection of their own,
+which must be post-quantum: with an older server the ports stay closed.
+
+**USB.** The device leaves this computer and appears on the server as if plugged in there,
+until you let go of it or disconnect: storage, printers, serial adapters, security keys, or a
+whole Bluetooth adapter (with everything paired to it). Its drivers run on the server, so the
+latency of the link matters: cameras and sound cards want a LAN. A shared device reaches the
+server's kernel and all of its users, which is why it is off until the server runs with
+`--usb`.
+
+| | Needs |
+|---|---|
+| Client on Linux | access to the device: `scripts/udev/70-glidedesk-usb.rules`, or root |
+| Client on Windows | [usbipd-win](https://github.com/dorssel/usbipd-win), with the device bound (`usbipd bind`). Its installer opens port 3240 to the network, unencrypted; glidedesk only uses it from the same computer, so disable that firewall rule |
+| Client on Android | nothing: the USB button, and Android's own permission |
+| Server on Linux | the kernel's `vhci-hcd` module, and root: the daemon with `--usb` does it for its sessions |
+| Server on Windows | [usbip-win2](https://github.com/vadimgrn/usbip-win2) |
+
+**Clipboard.** Text, formatted text, pictures and files, both ways, between Linux, Windows and
+Android (Android: text, formatted text and files). `--no-clipboard` turns it off.
+
+**Sending files.** Drop files or folders on the client's window, or share them from any
+Android app to glidedesk, and they land in the server user's downloads folder. The other way,
+in a terminal of the session: `glidedesk-host send FILE...`. A file never replaces another of
+the same name, and Windows marks what arrives as coming from another computer.
+
 ### Any browser
 
 Open `https://<server>:3390` (accept the self-signed certificate the first time), enter the
@@ -431,7 +478,8 @@ Alt+Tab where the browser allows it (Chrome, Edge). Works on phones and tablets 
 
 Install `glidedesk-android.apk`, enter the server, user and password, and choose **Low
 latency** (native protocol, hardware HEVC/H.264 decoding, the phone's refresh rate) or plain
-RDP. Touch moves the pointer; the keyboard button opens the on-screen keyboard.
+RDP. Touch moves the pointer; the keyboard button opens the on-screen keyboard, the USB button
+plugs a device connected to the phone into the server, and other apps can share files to it.
 
 ### Termux (Android) with termux-x11
 
@@ -518,13 +566,15 @@ also before anyone has signed in. From an administrator PowerShell:
 Everything after `--` is the `serve` command line; the service does not see your shell's
 environment, so give options as arguments (a `GLIDEDESK_PASSWORD` set in the shell is saved
 with them). `--user` is needed: the service's own account name is no use for logging in.
-Installing again updates the arguments and restarts the service. They are kept in
+The program copies itself to `C:\Program Files\glidedesk\glidedesk-host.exe` and the service
+runs that copy, which only administrators can change. Installing again updates it and the
+arguments, and restarts the service. The arguments are kept in
 `%ProgramData%\glidedesk\service.args`, and both the service and the host log to
 `%ProgramData%\glidedesk\host.log`; both files are readable only by administrators. When the
 console session changes (signing out, switching users) the host is restarted there, which
 drops the connection for a moment. The firewall does not ask for a service: allow the program
 yourself, e.g. `New-NetFirewallRule -DisplayName glidedesk -Direction Inbound -Program
-<path to the .exe> -Action Allow`. As a service the host cannot start the apps of
+"C:\Program Files\glidedesk\glidedesk-host.exe" -Action Allow`. As a service the host cannot start the apps of
 `apps.conf` (they would run as SYSTEM), and its state folder is SYSTEM's
 (`C:\Windows\System32\config\systemprofile\AppData\Roaming\glidedesk`): clients see a new
 certificate and Moonlight pairs again.
@@ -673,6 +723,36 @@ glidedesk does not open router ports itself with UPnP or NAT-PMP: a remote deskt
 not become reachable from the Internet without you deciding it, many routers have UPnP off
 (or are behind the provider's carrier-grade NAT, where it cannot help), and a forwarding rule
 or a VPN you set up yourself stays the same across restarts.
+
+## Security
+
+The whole session is encrypted, whatever the client; the only exception is the video of
+Moonlight versions from before 2024. What protects each part:
+
+| | Encryption | Key agreement | Who the server is |
+|---|---|---|---|
+| Native: login, input, clipboard, files | TLS 1.3 | X25519 + ML-KEM-768 (post-quantum) | certificate pinned on first use, or `--fingerprint` |
+| Native: video, sound | ChaCha20-Poly1305 with its own key per session, sent inside that TLS; replays are dropped | the same | the same |
+| Native: forwarded ports, USB devices | a second TLS 1.3 connection, refused unless post-quantum | the same | the same |
+| RDP | TLS, only with NLA; never RDP's own encryption | what the client offers | what the client checks (`mstsc` asks) |
+| Browser | HTTPS and DTLS-SRTP | classical for the media: browsers offer nothing else | self-signed, or `--tls-cert` |
+| Moonlight (`--gamestream`, off by default) | HTTPS, then AES-128-GCM (sound: AES-CBC, unauthenticated, as the protocol has it) | classical | pairing PIN |
+
+Post-quantum key agreement keeps a session recorded today from being decrypted by a future
+quantum computer. The certificates are still signed with ECDSA, as in SSH today: breaking that
+needs the quantum computer at the time of the connection. For the strictest setting use the
+glidedesk clients, close the rest (`--no-web`, and no RDP), and pin the fingerprint.
+
+Not hidden: that there is a session, and the sizes and times of its packets. Someone who watches
+the network can tell typing from video.
+
+The rest: wrong passwords are slowed down per address; passwords are compared in constant time
+and are never logged; the network-facing code is Rust, fuzzed (`fuzz/`), and the C libraries
+that remain (FFmpeg, OpenSSL for the browser's media, Opus) see only what an authenticated
+peer sends, FFmpeg's decoder on the client being the largest of them. Dependencies are checked for known
+vulnerabilities on every change. It has not been audited by anyone else.
+
+To report a vulnerability, see [SECURITY.md](.github/SECURITY.md).
 
 ## Building from source
 

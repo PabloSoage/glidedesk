@@ -686,6 +686,8 @@ async fn session(
                 if let Some((monitor, sync)) = video {
                     let i = match streams.iter().position(|s| s.monitor == monitor) {
                         Some(i) => i,
+                        // More than any server has.
+                        None if streams.len() >= 16 => continue,
                         None => {
                             streams.push(Stream::new(monitor));
                             streams.len() - 1

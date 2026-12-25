@@ -8,6 +8,9 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico);
         res.compile().expect("compiling the icon resource");
+        // A program run from the downloads folder must not load a DLL someone left there: the
+        // ones it links to come from System32 only.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         for lib in [
             "bcrypt", "ole32", "user32", "advapi32", "mfuuid", "strmiids",
         ] {

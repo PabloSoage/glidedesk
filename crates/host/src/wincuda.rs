@@ -54,7 +54,7 @@ impl D3dToCuda {
     pub fn new(ctx: Arc<CudaContext>, adapter: &IDXGIAdapter1) -> Result<Self> {
         // SAFETY: loading the CUDA driver; entry points follow cudaD3D11.h.
         unsafe {
-            let nvcuda = libloading::Library::new("nvcuda.dll").context("loading nvcuda.dll")?;
+            let nvcuda = crate::driver_library("nvcuda.dll").context("loading nvcuda.dll")?;
             let get_device: D3d11GetDevice = *nvcuda.get(b"cuD3D11GetDevice\0")?;
             let register: RegisterD3d11 = *nvcuda.get(b"cuGraphicsD3D11RegisterResource\0")?;
             ctx.bind_to_thread()?;

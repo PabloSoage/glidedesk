@@ -1,0 +1,52 @@
+# Fuzzing of everything that reads bytes from the other side. Apart from the workspace, as
+# cargo-fuzz wants it:
+#
+#   cargo +nightly fuzz run control     (and udp, tunnel, usb, clipboard)
+[package]
+name = "glidedesk-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+postcard = { version = "1", features = ["use-std"] }
+tokio = { version = "1", features = ["rt", "io-util", "time", "macros"] }
+glidedesk-proto = { path = "../crates/proto", features = ["ring", "images"] }
+glidedesk-tunnel = { path = "../crates/tunnel" }
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "udp"
+path = "fuzz_targets/udp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tunnel"
+path = "fuzz_targets/tunnel.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "usb"
+path = "fuzz_targets/usb.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "clipboard"
+path = "fuzz_targets/clipboard.rs"
+test = false
+doc = false
+
+[workspace]

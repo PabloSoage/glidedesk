@@ -58,7 +58,7 @@ async fn handle(mut tcp: tokio::net::TcpStream, peer: SocketAddr, stream: &Strea
     debug!(%peer, method = req.method, target = req.path, "RTSP");
     let (status, headers, body) = match stream.launch() {
         Some(l) if l.client.to_canonical() == peer.ip().to_canonical() => {
-            answer(&req, &l, stream, !is_private(peer.ip()))
+            answer(&req, &l, stream)
         }
         _ => ("503 Service Unavailable", Vec::new(), String::new()),
     };
@@ -75,16 +75,11 @@ async fn handle(mut tcp: tokio::net::TcpStream, peer: SocketAddr, stream: &Strea
 
 type Answer = (&'static str, Vec<(&'static str, String)>, String);
 
-fn answer(
-    req: &http::Request,
-    launch: &super::stream::Launch,
-    stream: &Stream,
-    remote: bool,
-) -> Answer {
+fn answer(req: &http::Request, launch: &super::stream::Launch, stream: &Stream) -> Answer {
     let ok = |headers, body| ("200 OK", headers, body);
     match req.method.as_str() {
         "OPTIONS" | "PLAY" => ok(Vec::new(), String::new()),
-        "DESCRIBE" => ok(Vec::new(), describe(stream.hevc, remote)),
+        "DESCRIBE" => ok(Vec::new(), describe(stream.hevc)),
         "SETUP" => {
             let ports = stream.ports;
             let (port, extra) = if req.path.contains("streamid=audio") {
@@ -126,39 +121,19 @@ fn ping(launch: &super::stream::Launch) -> String {
     String::from_utf8_lossy(&launch.ping_payload).into_owned()
 }
 
-/// Addresses on the client's own network or a private tunnel: loopback, link-local, private
-/// IPv4 ranges, shared address space (100.64/10, used by some VPNs) and IPv6 unique local.
-fn is_private(ip: std::net::IpAddr) -> bool {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (a == 100 && (64..128).contains(&b))
-        }
-        std::net::IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
-            v6.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
-        }
-    }
-}
-
 /// Sunshine feature flags (moonlight-common-c `LI_FF_*`): touch and pen events (1),
 /// controller arrival, touchpad and motion events (2). Without them Moonlight turns touch
 /// into mouse input and sends no motion.
 pub const FEATURE_FLAGS: u32 = 0x01 | 0x02;
 
-/// The `DESCRIBE` SDP: the Sunshine feature flags; encryption of the control stream
-/// (always), video and audio (offered: the client opts in; asked for from outside private
-/// networks); reference frame invalidation; HEVC if the encoder makes it (the VPS prefix is
+/// The `DESCRIBE` SDP: the Sunshine feature flags; encryption of the control
+/// stream, video and audio, all asked for (clients from before 2024 cannot do video); reference frame invalidation; HEVC if the encoder makes it (the VPS prefix is
 /// how GameStream says so); and the Opus layouts.
-fn describe(hevc: bool, remote: bool) -> String {
+fn describe(hevc: bool) -> String {
     let mut s = format!("a=x-ss-general.featureFlags:{FEATURE_FLAGS}\r\n");
     let supported = SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO;
-    let requested = if remote { supported } else { SS_ENC_CONTROL_V2 };
     s.push_str(&format!(
-        "a=x-ss-general.encryptionSupported:{supported}\r\na=x-ss-general.encryptionRequested:{requested}\r\n"
+        "a=x-ss-general.encryptionSupported:{supported}\r\na=x-ss-general.encryptionRequested:{supported}\r\n"
     ));
     // Lost frames are invalidated rather than answered with a keyframe where the encoder can
     // (NVENC); otherwise the host sends a keyframe anyway.
@@ -178,29 +153,12 @@ mod tests {
 
     #[test]
     fn describe_lists_codecs_and_audio() {
-        let d = describe(true, false);
+        let d = describe(true);
         assert!(d.contains("sprop-parameter-sets=AAAAAU"));
         assert!(d.contains("a=x-ss-general.encryptionSupported:7"));
-        assert!(d.contains("a=x-ss-general.encryptionRequested:1"));
-        assert!(describe(true, true).contains("a=x-ss-general.encryptionRequested:7"));
+        assert!(d.contains("a=x-ss-general.encryptionRequested:7"));
         // Moonlight looks for "a=fmtp:97 surround-params=<channels>" and reads the rest.
         assert_eq!(d.matches("surround-params=6").count(), 2);
-        assert!(!describe(false, false).contains("AAAAAU"));
-    }
-
-    #[test]
-    fn private_networks() {
-        for ip in [
-            "192.168.1.5",
-            "10.8.0.2",
-            "100.100.1.1",
-            "fd00::1",
-            "::ffff:10.0.0.1",
-        ] {
-            assert!(is_private(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in ["8.8.8.8", "100.200.1.1", "2a00:1450::1"] {
-            assert!(!is_private(ip.parse().unwrap()), "{ip}");
-        }
+        assert!(!describe(false).contains("AAAAAU"));
     }
 }

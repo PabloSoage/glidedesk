@@ -17,6 +17,8 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 
+#[cfg(target_os = "windows")]
+use anyhow::Context as _;
 use anyhow::{Result, bail};
 use ffmpeg_sys_next as ff;
 use tracing::info;
@@ -104,6 +106,15 @@ impl FfEncoder {
             (Kind::Software, Codec::H264) => "libx264",
             (Kind::Software, Codec::Hevc) => "libx265",
         };
+        // FFmpeg looks for AMD's library next to the program before System32; one already
+        // loaded is taken instead. Kept for good, as FFmpeg would.
+        #[cfg(target_os = "windows")]
+        if kind == Kind::Amf {
+            // SAFETY: AMD's driver library; its initialisers have no preconditions.
+            let lib = unsafe { crate::driver_library("amfrt64.dll") }
+                .context("loading amfrt64.dll (AMD driver)")?;
+            std::mem::forget(lib);
+        }
         let cname = CString::new(name).unwrap();
         // SAFETY: plain FFmpeg API use; every object is owned by `this` and freed in Drop.
         unsafe {

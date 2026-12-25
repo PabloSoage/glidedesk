@@ -262,8 +262,8 @@ impl InputBackend for XTestInput {
                 let kind = if down { KEY_PRESS } else { KEY_RELEASE };
                 self.fake(kind, (code + 8).min(255) as u8, 0, 0)
             }
-            Input::Keysym(sym, _) => {
-                debug!(sym, "Text without a key is not sent to X displays");
+            Input::Keysym(..) => {
+                debug!("Text without a key is not sent to X displays");
                 Ok(())
             }
             Input::Motion(x, y) => self.fake(MOTION_NOTIFY, 0, x as i16, y as i16),
