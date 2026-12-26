@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-android"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "glidedesk-client",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-client"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-desktop"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-host"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-probe"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-proto"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "arboard",
  "chacha20poly1305",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-tunnel"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "postcard",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-vr"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-vr-host"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "glidedesk-x11"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "nvenc-sys"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bindgen 0.73.2",
 ]

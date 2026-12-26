@@ -100,7 +100,7 @@ password** and gets a GNOME session of their own, kept when they disconnect; gli
 clients only, see [As a system service](#as-a-system-service-preview-native-protocol-only)):
 
 ```sh
-tar xf glidedesk-service-linux.tar.gz          # systemd/ and pam.d/
+tar xf glidedesk-service-linux.tar.gz          # systemd/, pam.d/ and udev/
 sudo install glidedesk-host-linux-x86_64-ubuntu26.04 /usr/local/bin/glidedesk-host
 sudo install glidedesk-session.sh /usr/local/bin/
 sudo cp systemd/*.service /etc/systemd/system/ && sudo cp pam.d/* /etc/pam.d/
@@ -118,12 +118,12 @@ $env:GLIDEDESK_PASSWORD = 'choose-a-password'
 Windows asks to allow it through the firewall: allow it. (3389 is Windows' own Remote
 Desktop, hence 3392.)
 
-**Windows**, with the system: put the `.exe` where it will stay (the service runs it from
-there), then from an **administrator** PowerShell:
+**Windows**, with the system, from an **administrator** PowerShell (the service runs a copy in
+`C:\Program Files\glidedesk`, so the download can go afterwards):
 
 ```powershell
 .\glidedesk-host-windows-x86_64.exe service install -- serve --user <you> --password 'choose-a-password' --bind 0.0.0.0:3392 --gamestream
-New-NetFirewallRule -DisplayName glidedesk -Direction Inbound -Action Allow -Program (Resolve-Path .\glidedesk-host-windows-x86_64.exe).Path
+New-NetFirewallRule -DisplayName glidedesk -Direction Inbound -Action Allow -Program "C:\Program Files\glidedesk\glidedesk-host.exe"
 ```
 
 Add `--virtual-display` to serve a monitor of the client's size (needs the SudoVDA driver,
@@ -186,7 +186,7 @@ Prebuilt binaries are on the [releases page](https://github.com/PabloSoage/glide
 | `glidedesk-host-linux-x86_64-ubuntu24.04` | the server for Ubuntu 24.04 (GNOME 46, FFmpeg 6), x86-64 |
 | `glidedesk-host-linux-x86_64-ubuntu26.04` | the server for Ubuntu 26.04 (GNOME 50, FFmpeg 8), x86-64 |
 | `glidedesk-session.sh` | starts the headless GNOME session the server runs in |
-| `glidedesk-service-linux.tar.gz` | the systemd units and PAM files to run the Linux server as a system service |
+| `glidedesk-service-linux.tar.gz` | the systemd units and PAM files to run the Linux server as a system service, and the udev rule to share USB devices from a Linux client |
 | `glidedesk-host-windows-x86_64.exe` | the server for Windows 10/11 (preview: shares the signed-in user's desktop) |
 | `glidedesk-windows-x86_64.exe` | desktop client for Windows |
 | `glidedesk-vr-windows-x86_64.zip` | VR, both sides ([preview](#vr-the-games-on-one-pc-the-headset-on-another-preview)): extract the whole folder on each PC |
@@ -454,7 +454,7 @@ server's kernel and all of its users, which is why it is off until the server ru
 
 | | Needs |
 |---|---|
-| Client on Linux | access to the device: `scripts/udev/70-glidedesk-usb.rules`, or root |
+| Client on Linux | access to the device: `scripts/udev/70-glidedesk-usb.rules` (in `glidedesk-service-linux.tar.gz`), or root |
 | Client on Windows | [usbipd-win](https://github.com/dorssel/usbipd-win), with the device bound (`usbipd bind`). Its installer opens port 3240 to the network, unencrypted; glidedesk only uses it from the same computer, so disable that firewall rule |
 | Client on Android | nothing: the USB button, and Android's own permission |
 | Server on Linux | the kernel's `vhci-hcd` module, and root: the daemon with `--usb` does it for its sessions |
