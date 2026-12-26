@@ -280,8 +280,8 @@ fn prune(base: &Path, now: u64) {
     }
 }
 
-/// The user's downloads folder.
-#[cfg(not(any(windows, target_os = "android")))]
+/// The user's downloads folder (in Termux too; the Android app has its own).
+#[cfg(not(windows))]
 pub fn downloads() -> Option<PathBuf> {
     let home = std::env::home_dir()?;
     let config = std::env::var_os("XDG_CONFIG_HOME")

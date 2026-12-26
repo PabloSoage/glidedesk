@@ -73,6 +73,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
       - run: ./gradlew :app:testDebugUnitTest --no-daemon
         working-directory: android
+      # The Rust parts the tests above do not build: the app's core and the Termux client.
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-ndk
+      - run: |
+          rustup target add aarch64-linux-android
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -P 29 clippy --locked -p glidedesk-android -- -D warnings
+          cargo ndk -t arm64-v8a -P 24 clippy --locked -p glidedesk-x11 -- -D warnings
 
   # Known vulnerabilities, yanked versions, licences and where the crates come from (deny.toml).
   audit:
