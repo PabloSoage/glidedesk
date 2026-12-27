@@ -23,6 +23,7 @@ mod android {
     use glidedesk_client::session::{ConnectOptions, Input, run};
     use glidedesk_client::trust::Trust;
     use glidedesk_tunnel::forward::{Forwards, State};
+    use glidedesk_tunnel::folder::{Folders, Spec};
     use glidedesk_tunnel::usb::Shares;
     use jni::JNIEnv;
     use jni::objects::{JClass, JObject, JObjectArray, JString};
@@ -143,6 +144,8 @@ mod android {
         /// Files sent from the session.
         received: Vec<String>,
         notice: Option<String>,
+        /// The session is hearing the microphone.
+        microphone: bool,
         /// The fingerprint of a server that is not the one trusted: ask the user.
         untrusted: Option<String>,
         /// The apps the server can open (native protocol).
@@ -155,6 +158,7 @@ mod android {
         decoder: Arc<Mutex<Decoder>>,
         status: Arc<Mutex<Status>>,
         usb: Shares,
+        folders: Folders,
     }
 
     /// Tracks the first frame to report "connected".
@@ -162,9 +166,28 @@ mod android {
         player: crate::audio::Player,
         decoder: Arc<Mutex<Decoder>>,
         status: Arc<Mutex<Status>>,
+        input: mpsc::UnboundedSender<Input>,
+        microphone: Option<crate::audio::Microphone>,
     }
 
     impl VideoSink for Sink {
+        fn microphone(&mut self, on: bool) {
+            self.microphone = None;
+            if on {
+                let tx = self.input.clone();
+                let voice = move |pcm| {
+                    let _ = tx.send(Input::Voice(pcm));
+                };
+                match crate::audio::Microphone::start(voice) {
+                    Ok(m) => self.microphone = Some(m),
+                    Err(e) => {
+                        self.notice(&format!("No microphone: {e}"));
+                        let _ = self.input.send(Input::Microphone(false));
+                    }
+                }
+            }
+            self.status.lock().unwrap().microphone = self.microphone.is_some();
+        }
         fn reset(&mut self, width: u32, height: u32, codec: VideoCodec) {
             self.status.lock().unwrap().connected = true;
             self.decoder.lock().unwrap().reset(width, height, codec);
@@ -280,10 +303,14 @@ mod android {
         let (tx, rx) = mpsc::unbounded_channel();
         let usb = Shares::default();
         let shares = usb.clone();
+        let folders = Folders::default();
+        let shared_folders = folders.clone();
         let sink: SharedSink = Arc::new(Mutex::new(Sink {
             player: Default::default(),
             decoder: Arc::clone(&decoder),
             status: Arc::clone(&status),
+            input: tx.clone(),
+            microphone: None,
         }));
         let st = Arc::clone(&status);
         runtime.spawn(async move {
@@ -303,7 +330,7 @@ mod android {
                     monitors: Vec::new(),
                     forwards,
                     usb: shares,
-                    folders: Default::default(),
+                    folders: shared_folders,
                     // Kotlin moves them to the phone's downloads.
                     downloads: Some(std::env::temp_dir().join("received")),
                 };
@@ -325,6 +352,7 @@ mod android {
             decoder,
             status,
             usb,
+            folders,
         })) as jlong
     }
 
@@ -584,6 +612,15 @@ mod android {
         string_array(&mut env, &apps)
     }
 
+    /// What is wrong with something shared; nothing if it is in the server.
+    fn problem(s: State) -> String {
+        match s {
+            State::Waiting => "connecting".to_owned(),
+            State::Active => String::new(),
+            State::Failed(why) => why,
+        }
+    }
+
     /// Plugs a USB device of the phone into the server. `fd`: of its `UsbDeviceConnection`,
     /// which can be closed after this.
     #[unsafe(no_mangle)]
@@ -628,16 +665,73 @@ mod android {
         let shares = session(h).map(|s| s.usb.list()).unwrap_or_default();
         let list: Vec<String> = shares
             .into_iter()
-            .flat_map(|s| {
-                let state = match s.state {
-                    State::Waiting => "connecting".to_owned(),
-                    State::Active => String::new(),
-                    State::Failed(why) => why,
-                };
-                [s.id, state]
-            })
+            .flat_map(|s| [s.id, problem(s.state)])
             .collect();
         string_array(&mut env, &list)
+    }
+
+    /// Shares a folder of the phone with the server: `here:/path`, or `here-ro:/path` to let
+    /// nobody write.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeFolderAdd(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        spec: JString,
+    ) {
+        let spec = Spec::parse(&string(&mut env, &spec));
+        if let (Some(s), Ok(spec)) = (session(h), spec) {
+            s.folders.add(spec);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeFolderRemove(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        spec: JString,
+    ) {
+        let spec = Spec::parse(&string(&mut env, &spec));
+        if let (Some(s), Ok(spec)) = (session(h), spec) {
+            s.folders.remove(&spec);
+        }
+    }
+
+    /// The folders added, two texts each: as they were added, and what is wrong with it (empty:
+    /// it is in the server).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeFolderList(
+        mut env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+    ) -> jobjectArray {
+        let list = session(h).map(|s| s.folders.list()).unwrap_or_default();
+        let list: Vec<String> = list
+            .into_iter()
+            .flat_map(|f| [f.spec.to_string(), problem(f.state)])
+            .collect();
+        string_array(&mut env, &list)
+    }
+
+    /// Asks the server to take the phone's microphone, or not any more.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeMicrophone(
+        _env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+        on: jboolean,
+    ) {
+        send(h, Input::Microphone(on != 0));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_pablosoage_glidedesk_NativeSession_nativeMicrophoneOn(
+        _env: JNIEnv,
+        _c: JClass,
+        h: jlong,
+    ) -> jboolean {
+        session(h).is_some_and(|s| s.status.lock().unwrap().microphone).into()
     }
 
     /// Text copied on the phone, and its HTML (empty if it has none).

@@ -58,6 +58,20 @@ class NativeSession private constructor(private var handle: Long, val lowLatency
         get() = if (handle == 0L) emptyMap()
         else nativeUsbList(handle).orEmpty().toList().chunked(2).associate { it[0] to it[1] }
 
+    /** Shares a folder of the phone: `here:/path`, or `here-ro:/path` to let nobody write. */
+    fun folderAdd(spec: String) { if (handle != 0L) nativeFolderAdd(handle, spec) }
+    fun folderRemove(spec: String) { if (handle != 0L) nativeFolderRemove(handle, spec) }
+
+    /** The folders shared: what is wrong with each, as it was added (empty: it is in the server). */
+    val folders: Map<String, String>
+        get() = if (handle == 0L) emptyMap()
+        else nativeFolderList(handle).orEmpty().toList().chunked(2).associate { it[0] to it[1] }
+
+    /** Whether the server hears the phone's microphone; to set it, the app has to have the permission. */
+    var microphone: Boolean
+        get() = handle != 0L && nativeMicrophoneOn(handle)
+        set(on) { if (handle != 0L) nativeMicrophone(handle, on) }
+
     fun setSurface(surface: Surface?) = nativeSetSurface(handle, surface)
     fun mouseMove(x: Int, y: Int) = nativeMouseMove(handle, x, y)
     /** 0 left, 1 middle, 2 right. */
@@ -114,6 +128,11 @@ class NativeSession private constructor(private var handle: Long, val lowLatency
         @JvmStatic private external fun nativeUsbAdd(handle: Long, id: String, name: String, fd: Int)
         @JvmStatic private external fun nativeUsbRemove(handle: Long, id: String)
         @JvmStatic private external fun nativeUsbList(handle: Long): Array<String>?
+        @JvmStatic private external fun nativeFolderAdd(handle: Long, spec: String)
+        @JvmStatic private external fun nativeFolderRemove(handle: Long, spec: String)
+        @JvmStatic private external fun nativeFolderList(handle: Long): Array<String>?
+        @JvmStatic private external fun nativeMicrophone(handle: Long, on: Boolean)
+        @JvmStatic private external fun nativeMicrophoneOn(handle: Long): Boolean
         @JvmStatic private external fun nativeUntrusted(handle: Long): String?
         @JvmStatic private external fun nativeWarning(handle: Long): String?
         @JvmStatic private external fun nativeTakeClipboard(handle: Long): Array<String>?

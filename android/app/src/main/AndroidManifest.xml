@@ -7,14 +7,24 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- The microphone in the session, once the user turns it on there. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Sharing folders of the phone with a server (FolderShare.kt), which reads and writes them by
+         name as any program would. Asked for only then. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
     <!-- In-app updates (update/): hands the release APK downloaded from GitHub to an installer. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Sharing the phone's USB devices with a server (usb host), where there is a port for it. -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <!-- Android 11+ package visibility: lets the updater list every app that installs APKs
          (the system installer, Install With Options with Shizuku, SAI…). -->
@@ -30,6 +40,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="glidedesk"
+        android:requestLegacyExternalStorage="true"
         android:theme="@style/Theme.Glidedesk">
         <activity
             android:name=".MainActivity"
@@ -49,6 +60,14 @@
                 <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".SessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|microphone">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Remote desktop client: keeps the session, and the folders, ports and USB devices shared through it, while the user is in another app, with an ongoing notification to disconnect" />
+        </service>
         <!-- The phone server: a launcher entry of its own, apart from the client. -->
         <activity
             android:name=".server.ServerActivity"

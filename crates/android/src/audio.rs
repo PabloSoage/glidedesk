@@ -1,6 +1,7 @@
 //! The session's sound (PCM S16LE, 48 kHz, stereo) through AAudio, with a short queue in
 //! front as in the desktop client (`crates/desktop/src/audio.rs`): above [`MAX_QUEUE_MS`]
-//! the oldest samples go, so that a burst never becomes a delay.
+//! the oldest samples go, so that a burst never becomes a delay. And the phone's microphone
+//! for the session.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ndk::audio::{
-    AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioStream,
+    AudioCallbackResult, AudioDirection, AudioFormat, AudioInputPreset, AudioPerformanceMode, AudioStream,
     AudioStreamBuilder,
 };
 use tracing::{info, warn};
@@ -24,6 +25,46 @@ struct Output(#[expect(dead_code)] AudioStream);
 // SAFETY: AAudio's streams belong to no thread; this one is only closed, by whoever has the
 // `Player` for itself.
 unsafe impl Send for Output {}
+
+/// The microphone, recording until dropped.
+pub struct Microphone(#[expect(dead_code)] AudioStream);
+
+// SAFETY: as [`Output`].
+unsafe impl Send for Microphone {}
+
+impl Microphone {
+    /// `voice` gets blocks of 10 ms, 48 kHz mono S16LE. The app must have the permission to
+    /// record.
+    pub fn start(mut voice: impl FnMut(Vec<u8>) + Send + 'static) -> Result<Self, ndk::audio::AudioError> {
+        const BLOCK: usize = RATE as usize / 100 * 2;
+        let mut block = Vec::with_capacity(BLOCK);
+        let stream = AudioStreamBuilder::new()?
+            .direction(AudioDirection::Input)
+            .sample_rate(RATE)
+            .channel_count(1)
+            .format(AudioFormat::PCM_I16)
+            // Without the echo of what the session plays.
+            .input_preset(AudioInputPreset::VoiceCommunication)
+            .data_callback(Box::new(move |_, samples, frames| {
+                // SAFETY: AAudio's buffer of `frames` mono 16-bit frames, ours for the call.
+                let samples = unsafe {
+                    std::slice::from_raw_parts(samples.cast::<i16>(), frames.max(0) as usize)
+                };
+                for s in samples {
+                    block.extend(s.to_le_bytes());
+                    if block.len() == BLOCK {
+                        voice(std::mem::replace(&mut block, Vec::with_capacity(BLOCK)));
+                    }
+                }
+                AudioCallbackResult::Continue
+            }))
+            .error_callback(Box::new(|_, e| warn!(%e, "The microphone went away")))
+            .open_stream()?;
+        stream.request_start()?;
+        info!("Microphone on");
+        Ok(Self(stream))
+    }
+}
 
 #[derive(Default)]
 pub struct Player {

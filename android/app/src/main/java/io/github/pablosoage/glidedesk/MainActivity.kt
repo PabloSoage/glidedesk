@@ -5,8 +5,10 @@ import android.os.Bundle
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +21,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -110,6 +115,7 @@ class MainActivity : ComponentActivity() {
                                 refresh, fingerprint = extras.getString("fingerprint") ?: "",
                                 forwards = extras.getString("forwards") ?: "",
                             )
+                            extras.getString("folders")?.split('|')?.forEach { session?.folderAdd(it) }
                         }
                     }
                     val s = session
@@ -367,17 +373,32 @@ private fun SessionScreen(
     var view by remember { mutableStateOf<SessionView?>(null) }
     var warning by remember { mutableStateOf<String?>(null) }
     var usbDialog by remember { mutableStateOf(false) }
+    var folderDialog by remember { mutableStateOf(false) }
+    var microphone by remember { mutableStateOf(false) }
+    val record = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) session.microphone = true
+    }
     val context = androidx.compose.ui.platform.LocalContext.current
     val clipboard = remember(session) { ClipboardBridge(context, session) }
     androidx.compose.runtime.DisposableEffect(clipboard) {
         clipboard.start()
         onDispose { clipboard.stop() }
     }
+    // Again when the microphone goes on or off: the service says that it is used.
+    LaunchedEffect(session, microphone) { SessionService.start(context, microphone) { onEnd("") } }
+    androidx.compose.runtime.DisposableEffect(session) {
+        onDispose {
+            SessionService.stop(context)
+            // Also when the app is swiped away.
+            session.close()
+        }
+    }
     LaunchedEffect(session) {
         var appsSeen = false
         while (true) {
             state = session.state
             warning = session.warning
+            microphone = session.microphone
             clipboard.poll()
             session.takeNotice()?.let { toast(context, it) }
             session.takeReceived()?.let { paths ->
@@ -410,6 +431,7 @@ private fun SessionScreen(
         onDispose { controller?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars()) }
     }
     if (usbDialog) UsbDialog(session) { usbDialog = false }
+    if (folderDialog) FolderDialog(session) { folderDialog = false }
     Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { ctx -> SessionView(ctx, session, scale).also { view = it; it.requestFocus() } },
@@ -443,6 +465,20 @@ private fun SessionScreen(
             if (session.lowLatency && UsbShare.available(context)) {
                 SmallFloatingActionButton(onClick = { usbDialog = true }) {
                     androidx.compose.material3.Icon(Icons.Filled.Usb, "USB devices")
+                }
+            }
+            if (session.lowLatency) {
+                SmallFloatingActionButton(onClick = { folderDialog = true }) {
+                    androidx.compose.material3.Icon(Icons.Filled.Folder, "Shared folders")
+                }
+                SmallFloatingActionButton(onClick = {
+                    if (microphone) session.microphone = false
+                    else record.launch(android.Manifest.permission.RECORD_AUDIO)
+                }) {
+                    androidx.compose.material3.Icon(
+                        if (microphone) Icons.Filled.Mic else Icons.Filled.MicOff,
+                        if (microphone) "Turn the microphone off" else "Turn the microphone on",
+                    )
                 }
             }
             SmallFloatingActionButton(onClick = { onEnd("") }) {
