@@ -278,7 +278,7 @@ async fn main() -> Result<()> {
         }
     }
     let _ = tx.send(Input::Disconnect);
-    let _ = tokio::time::timeout(Duration::from_secs(3), session).await;
+    let ended = tokio::time::timeout(Duration::from_secs(3), session).await;
     let s = sink.lock().unwrap();
     println!(
         "frames {} ({:.1} fps), {:.2} MB, resets {:?}, out {}",
@@ -295,5 +295,9 @@ async fn main() -> Result<()> {
         println!("monitor {id}: frames {}, resets {:?}", m.frames, m.resets);
     }
     glidedesk_tunnel::usb::wait_until_back();
-    Ok(())
+    match ended {
+        Ok(session) => session?,
+        // Still closing.
+        Err(_) => Ok(()),
+    }
 }

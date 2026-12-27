@@ -5,7 +5,7 @@
 //! The kernel's drivers are detached from the device while it is away, and attached again
 //! when [`Device`] is dropped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -295,8 +295,9 @@ pub struct Device {
     configurations: Vec<Configuration>,
     /// The value of the configuration in use, 0 for none.
     active: u8,
-    /// The setting in use of each interface claimed.
-    settings: HashMap<u8, u8>,
+    /// The setting in use of each interface claimed. In order, as their drivers are attached
+    /// again: the numbers of a serial adapter's ports (ttyUSB0...) come from it.
+    settings: BTreeMap<u8, u8>,
     /// Transfers the kernel has. After `fd`: closing it gives their memory back.
     transfers: HashMap<u32, Transfer>,
     pub info: UsbDevice,
@@ -355,7 +356,7 @@ impl Device {
             fd,
             configurations,
             active: active[0],
-            settings: HashMap::new(),
+            settings: BTreeMap::new(),
             transfers: HashMap::new(),
             info,
         };
@@ -391,7 +392,7 @@ impl Device {
 
     fn release(&mut self) -> Vec<u8> {
         let mut released = Vec::new();
-        for (i, _) in self.settings.drain() {
+        for i in std::mem::take(&mut self.settings).into_keys() {
             let _ = ioctl(&self.fd, RELEASE_INTERFACE, &mut u32::from(i));
             released.push(i);
         }
