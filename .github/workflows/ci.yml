@@ -80,6 +80,55 @@ jobs:
           choco install winfsp -y --no-progress
           cargo build --locked --release -p glidedesk-tunnel --example folder
           python scripts/test/folder.py target/release/examples/folder.exe
+
+  # The host with FFmpeg, installed as a service and used by a client, with real drivers.
+  windows-host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # FFmpeg and OpenSSL take 25 minutes to build: kept as soon as they are.
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: vcpkg
+        with:
+          path: vcpkg_installed_host
+          key: vcpkg-host-${{ hashFiles('vcpkg.json') }}
+      - name: Libraries
+        run: |
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Add-Content $env:GITHUB_ENV
+          "FFMPEG_DIR=$pwd/vcpkg_installed_host/x64-windows-static-md" | Add-Content $env:GITHUB_ENV
+          # The runner's copy has no history: the versions of vcpkg.json.
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch -q --depth 1 origin (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout -q FETCH_HEAD
+          if ('${{ steps.vcpkg.outputs.cache-hit }}' -ne 'true') {
+            & "$env:VCPKG_INSTALLATION_ROOT/vcpkg" install --triplet x64-windows-static-md --x-manifest-root=. --x-install-root=vcpkg_installed_host --x-feature=host
+            if ($LASTEXITCODE) { exit 1 }
+          }
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.vcpkg.outputs.cache-hit != 'true'
+        with:
+          path: vcpkg_installed_host
+          key: ${{ steps.vcpkg.outputs.cache-primary-key }}
+      - run: |
+          scripts/build-windows.ps1 --host --locked
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release -p glidedesk-client --bin glidedesk-dump
+      - run: scripts/test/windows_drivers.ps1
+      - run: python -X utf8 scripts/test/windows_service.py target/release/glidedesk-host.exe target/release/glidedesk-dump.exe
+        timeout-minutes: 10
+      - run: |
+          $env:OPENSSL_DIR = $env:FFMPEG_DIR; $env:OPENSSL_STATIC = '1'
+          cargo clippy --locked -p glidedesk-host --no-default-features --features web --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked -p glidedesk-desktop --all-targets -- -D warnings
+
   # Parts of the computer as USB devices and shared folders, against the drivers of a real kernel.
   devices:
     runs-on: ubuntu-latest
@@ -93,10 +142,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
-          qemu-system-x86 busybox-static cpio zstd kmod fuse3
+          qemu-system-x86 busybox-static cpio zstd kmod fuse3 fido2-tools alsa-utils
       - run: cargo build --locked --release -p glidedesk-tunnel --example fake_usb --example folder
       # The runner's kernel lacks most of the drivers.
       - run: sudo scripts/test/vm.sh python3 scripts/test/board.py target/release/examples/fake_usb
+      - run: sudo scripts/test/vm.sh python3 scripts/test/usb.py target/release/examples/fake_usb
       - run: sudo scripts/test/vm.sh python3 scripts/test/folder.py target/release/examples/folder
   # The Kotlin side: the Rust core is not built for it.
   android:
