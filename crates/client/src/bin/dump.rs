@@ -80,6 +80,9 @@ struct Args {
     /// With --native: take the files the server sends, into this folder.
     #[arg(long, value_name = "FOLDER")]
     downloads: Option<std::path::PathBuf>,
+    /// With --native: copy this file to the session's clipboard. Repeatable.
+    #[arg(long, value_name = "FILE")]
+    copy: Vec<std::path::PathBuf>,
     /// With --native: copy this PNG to the session; what is copied there is described on
     /// stderr.
     #[arg(long, value_name = "FILE")]
@@ -117,6 +120,9 @@ impl VideoSink for FileSink {
             c.html,
             len(c.png.as_deref())
         );
+    }
+    fn files(&mut self, paths: Vec<std::path::PathBuf>) {
+        eprintln!("copied files {paths:?}");
     }
     fn received(&mut self, paths: Vec<std::path::PathBuf>) {
         eprintln!("received {paths:?}");
@@ -239,6 +245,9 @@ async fn main() -> Result<()> {
     // Read once the session is up.
     if !a.send.is_empty() {
         let _ = tx.send(Input::SendFiles(a.send));
+    }
+    if !a.copy.is_empty() {
+        let _ = tx.send(Input::Files(a.copy));
     }
     if let Some(p) = a.copy_picture {
         let _ = tx.send(Input::Content(glidedesk_client::Content {
