@@ -15,5 +15,8 @@ tracing = "0.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["io-std", "rt-multi-thread"] }

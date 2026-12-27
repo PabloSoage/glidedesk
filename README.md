@@ -460,6 +460,21 @@ server's kernel and all of its users, which is why it is off until the server ru
 | Server on Linux | the kernel's `vhci-hcd` module, and root: the daemon with `--usb` does it for its sessions |
 | Server on Windows | [usbip-win2](https://github.com/vadimgrn/usbip-win2) |
 
+**Parts of the computer.** What is not on USB is presented as the USB device that does the
+same, with drivers the server's system already has, so a Raspberry Pi can lend its hardware to
+a desktop elsewhere. `--usb` takes these too, and the window lists them:
+
+| `--usb` | On the server | Client needs |
+|---|---|---|
+| `bluetooth` or `bluetooth:hci0` | a Bluetooth adapter (no call audio) | Linux, root |
+| `serial:/dev/ttyS0` | a serial port, `/dev/ttyACM0` or COM (TX, RX, DTR, RTS, break) | Linux, access to the port |
+| `i2c:1` | an I2C bus (Linux servers) | Linux, access to `/dev/i2c-1` |
+| `gpio:0`, `gpio:0=17+27` | a GPIO chip with those lines (Linux servers): outputs, inputs and edges | Linux, access to `/dev/gpiochip0` |
+| `camera` | a webcam, up to 1080p | Linux with `rpicam-vid` |
+| `disk:/dev/sdb`, `disk:2`, `disk:file.img` | a USB drive, block by block | the disk unmounted (offline on Windows), root or administrator |
+
+`disk-ro:` instead of `disk:` lets nobody write. The kernel's driver for GPIO (`dln2`) is in
+Ubuntu's and Debian's x86 kernels, but not in Raspberry Pi OS or WSL.
 **Clipboard.** Text, formatted text, pictures and files, both ways, between Linux, Windows and
 Android (Android: text, formatted text and files). `--no-clipboard` turns it off.
 

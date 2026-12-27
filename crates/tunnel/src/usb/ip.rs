@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 /// Largest transfer accepted. usbfs itself allows 16 MB in all.
 pub const MAX_TRANSFER: u32 = 16 << 20;
@@ -392,21 +392,33 @@ where
     S: AsyncRead + AsyncWrite,
     C: AsyncRead + AsyncWrite,
 {
-    let (mut system_rd, mut system_wr) = tokio::io::split(system);
-    let (client_rd, mut client_wr) = tokio::io::split(client);
-    let mut client_rd = tokio::io::BufReader::with_capacity(64 << 10, client_rd);
+    // A disk's transfers come by the hundred, of 4 kB each: together both ways, and sent as
+    // soon as there are no more at hand.
+    const BUFFER: usize = 128 << 10;
+    let (system_rd, system_wr) = tokio::io::split(system);
+    let (client_rd, client_wr) = tokio::io::split(client);
+    let mut system_rd = BufReader::with_capacity(BUFFER, system_rd);
+    let mut client_rd = BufReader::with_capacity(BUFFER, client_rd);
+    let mut system_wr = BufWriter::with_capacity(BUFFER, system_wr);
+    let mut client_wr = BufWriter::with_capacity(BUFFER, client_wr);
     let pending = std::sync::Mutex::new(Pending::default());
     let commands = async {
         while let Some(c) = read_command(&mut system_rd).await? {
             pending.lock().unwrap().asked(&c)?;
             // The client has one device on this stream: it needs no number.
             write_command(&mut client_wr, 0, &c).await?;
+            if system_rd.buffer().is_empty() {
+                client_wr.flush().await?;
+            }
         }
         Ok(())
     };
     let replies = async {
         while let Some(r) = Pending::answer(&pending, &mut client_rd).await? {
             write_reply(&mut system_wr, &r).await?;
+            if client_rd.buffer().is_empty() {
+                system_wr.flush().await?;
+            }
         }
         Ok(())
     };

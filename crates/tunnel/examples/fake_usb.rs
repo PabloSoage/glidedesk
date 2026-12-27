@@ -5,6 +5,8 @@
 //!   disk's contents are in memory.
 //! - `fake_usb iso 1-1`: reads the isochronous endpoint of the device plugged in there and
 //!   checks what comes; with `alternate`, that of the interface's other setting.
+//! - `fake_usb share gpio:0`: plugs that part of this computer into this same system, as a
+//!   USB device, until Enter or the end of its input. `fake_usb list` says which there are.
 //! - `fake_usb daemon 1000`: attaches devices for that user's hosts, as `glidedesk-host
 //!   daemon --usb` does.
 
@@ -19,12 +21,19 @@ async fn main() -> std::io::Result<()> {
         ["disk"] => linux::disk().await,
         ["iso", bus_id] => linux::iso(bus_id, 4).await,
         ["iso", bus_id, "alternate"] => linux::iso(bus_id, 3).await,
+        ["list"] => {
+            for d in glidedesk_tunnel::usb::list().await? {
+                println!("{}  {}  ({})", d.bus_id, d.name, d.kind);
+            }
+            Ok(())
+        }
+        ["share", id] => linux::share(id).await,
         ["daemon", uid] => {
             let uid: u32 = uid.parse().map_err(std::io::Error::other)?;
             glidedesk_tunnel::usb::vhci::serve_hosts(move |u| u == uid).await
         }
         _ => {
-            eprintln!("fake_usb disk | iso BUS-PORT [alternate] | daemon UID");
+            eprintln!("fake_usb disk | list | share ID | iso BUS-PORT [alternate] | daemon UID");
             std::process::exit(2);
         }
     }
@@ -217,6 +226,22 @@ mod linux {
             r = serve => r,
             _ = stdin.read_u8() => Ok(()),
         }
+    }
+
+    pub async fn share(id: &str) -> io::Result<()> {
+        let id = glidedesk_tunnel::usb::parse_id(id).map_err(io::Error::other)?;
+        let device = glidedesk_tunnel::usb::board::take(&id)?;
+        let info = device.info();
+        let system = vhci::attach(info.speed).await?;
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        tokio::spawn(ip::relay(system, theirs));
+        println!("plugged in: {}", info.name);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = tokio::io::stdin().read_u8().await;
+            drop(stop);
+        });
+        device.serve(ours, stopped).await
     }
 
     pub async fn iso(bus_id: &str, endpoint: u8) -> io::Result<()> {

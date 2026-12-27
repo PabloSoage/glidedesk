@@ -559,7 +559,8 @@ where
     let fd = Ready(device.fd.as_raw_fd());
     // SAFETY: `ready` is dropped before `device`, declared earlier, closes the descriptor.
     let ready = unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::WRITABLE) }?;
-    let (mut rd, wr) = tokio::io::split(stream);
+    let (rd, wr) = tokio::io::split(stream);
+    let mut rd = tokio::io::BufReader::with_capacity(64 << 10, rd);
     let mut wr = tokio::io::BufWriter::with_capacity(64 << 10, wr);
     let (tx, mut commands) = mpsc::channel(64);
     // Apart, as half a command read cannot be put back.

@@ -59,7 +59,10 @@ struct Args {
     #[arg(short = 'R', value_name = "FORWARD", value_parser = Forward::remote)]
     remote: Vec<Forward>,
     /// Plug a USB device of this side into the server: vendor:product (046d:c52b) or where it
-    /// is plugged in (1-4). Repeatable. For servers with --usb.
+    /// is plugged in (1-4). Repeatable. For servers with --usb. Parts of this computer go as
+    /// USB devices too: `bluetooth`, `serial:/dev/ttyS0`, `i2c:1`, `gpio:0=17+27` (lines 17
+    /// and 27 of chip 0), `camera` (Linux), and `disk:/dev/sdb` or `disk:2` (Windows), a disk
+    /// that is not mounted; `disk-ro:` lets nobody write.
     #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
     usb: Vec<String>,
 }

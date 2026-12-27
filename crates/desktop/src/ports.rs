@@ -190,10 +190,12 @@ impl Usb {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let hint = |t: &str| RichText::new(t).size(11.0).color(Color32::from_gray(160));
         self.look(ui.ctx());
-        ui.label(RichText::new("USB devices in the server").strong());
+        ui.label(RichText::new("Devices of this computer in the server").strong());
         ui.label(hint(
             "A device you tick leaves this computer and is plugged into the server, until you \
-             untick it or disconnect. A Bluetooth adapter takes its paired devices along.",
+             untick it or disconnect: USB devices, and on Linux the Bluetooth, serial ports, I2C, \
+             GPIO and cameras of the computer itself. A disk has to be unmounted (offline on \
+             Windows).",
         ));
         ui.add_space(4.0);
         let shares = self.shares.list();
@@ -230,7 +232,9 @@ impl Usb {
                     match share {
                         Some(s) => self.shares.remove(&s.id),
                         // Two alike are told apart by where they are plugged in.
-                        None if devices.iter().filter(|o| o.id() == d.id()).count() > 1 => {
+                        None if d.board()
+                            || devices.iter().filter(|o| o.id() == d.id()).count() > 1 =>
+                        {
                             self.shares.add(&d.bus_id, &d.name);
                         }
                         None => self.shares.add(&d.id(), &d.name),

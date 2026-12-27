@@ -59,6 +59,36 @@ jobs:
       - run: cargo clippy --locked -p glidedesk-proto -p glidedesk-tunnel -p glidedesk-client --all-targets -- -D warnings
       - run: cargo test --locked --no-fail-fast -p glidedesk-proto -p glidedesk-tunnel -p glidedesk-client
 
+      # A disk that is not in use is shared whole; one made for it.
+      - name: Offline disk
+        run: |
+          $vhd = "$env:RUNNER_TEMP\test.vhdx"
+          "create vdisk file=$vhd maximum=64 type=expandable", "attach vdisk" | diskpart
+          $n = (Get-DiskImage $vhd).Number
+          Set-Disk $n -IsOffline $false
+          $env:GLIDEDESK_TEST_DISK = "ONLINE $n"
+          cargo test --locked -p glidedesk-tunnel windows_disk -- --ignored
+          if ($LASTEXITCODE) { exit 1 }
+          Set-Disk $n -IsReadOnly $false
+          Set-Disk $n -IsOffline $true
+          $env:GLIDEDESK_TEST_DISK = "OFFLINE $n"
+          cargo test --locked -p glidedesk-tunnel windows_disk -- --ignored
+
+  # Parts of the computer as USB devices, against the drivers of a real kernel.
+  devices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+      - run: cargo build --locked --release -p glidedesk-tunnel --example fake_usb
+      - run: sudo python3 scripts/test/board.py target/release/examples/fake_usb
+
   # The Kotlin side: the Rust core is not built for it.
   android:
     runs-on: ubuntu-latest

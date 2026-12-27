@@ -9,7 +9,12 @@
 //!   usbipd-win, whose service lends devices on this computer's port 3240.
 //! - The server's side ([`plug`]) is `vhci` on Linux. On Windows it is usbip-win2, whose
 //!   driver connects to a port of the loopback that is open just for it.
+//!
+//! What is not a USB device but can pass for one goes the same way ([`board`]): the
+//! Bluetooth, serial ports, I2C, GPIO and camera of a Raspberry Pi, and internal disks.
 
+#[cfg(any(target_os = "linux", windows))]
+pub mod board;
 pub mod ip;
 #[cfg(target_os = "linux")]
 pub mod vhci;
@@ -46,7 +51,12 @@ pub struct Local {
 impl Local {
     /// Whether `id` (`046d:c52b`, or where it is plugged in) means this device.
     pub fn is(&self, id: &str) -> bool {
-        id == self.bus_id || id.eq_ignore_ascii_case(&self.id())
+        id == self.bus_id || !is_board(&self.bus_id) && id.eq_ignore_ascii_case(&self.id())
+    }
+
+    /// Whether it is not a USB device, but a part of this computer that passes for one.
+    pub fn board(&self) -> bool {
+        is_board(&self.bus_id)
     }
 
     /// `vendor:product`, which stays the same in another port.
@@ -55,9 +65,61 @@ impl Local {
     }
 }
 
+/// The parts of a computer that can be shared as USB devices.
+const BOARD: [&str; 7] = ["bluetooth", "serial", "i2c", "gpio", "camera", "disk", "disk-ro"];
+
+fn is_board(id: &str) -> bool {
+    id.split_once(':').is_some_and(|(what, _)| BOARD.contains(&what))
+}
+
+/// The whole name of a part of this computer; `None` if it is not the name of one.
+fn parse_board(s: &str) -> Option<Result<String, String>> {
+    let (what, which) = s.split_once(':').unwrap_or((s, ""));
+    let what = what.to_ascii_lowercase();
+    if !BOARD.contains(&what.as_str()) {
+        return None;
+    }
+    let number = |n: &str| !n.is_empty() && n.len() < 6 && n.bytes().all(|b| b.is_ascii_digit());
+    let after = |prefix: &str| {
+        let w = which.strip_prefix("/dev/").unwrap_or(which);
+        w.strip_prefix(prefix).unwrap_or(w).to_owned()
+    };
+    let (which, ok, like) = match what.as_str() {
+        "bluetooth" => {
+            let n = if which.is_empty() { "0".into() } else { after("hci") };
+            (format!("hci{n}"), number(&n), "bluetooth or bluetooth:hci0")
+        }
+        "camera" => {
+            let n = if which.is_empty() { "0" } else { which };
+            (n.to_owned(), number(n), "camera or camera:0")
+        }
+        "i2c" => {
+            let n = after("i2c-");
+            (n.clone(), number(&n), "i2c:1")
+        }
+        "gpio" => {
+            let n = after("gpiochip");
+            let (chip, lines) = n.split_once('=').unwrap_or((&n, "0"));
+            let ok = number(chip) && lines.split('+').all(number);
+            (n, ok, "gpio:0, or gpio:0=17+27 for those lines")
+        }
+        "serial" if which.starts_with('/') => (which.to_owned(), true, ""),
+        "serial" => (format!("/dev/{which}"), !which.is_empty(), "serial:/dev/serial0"),
+        _ => (which.to_owned(), !which.is_empty(), "disk:/dev/sdb, or disk:1 on Windows"),
+    };
+    Some(if ok {
+        Ok(format!("{what}:{which}"))
+    } else {
+        Err(format!("{s:?}: write it as {like}"))
+    })
+}
+
 /// Checks a device's name on the command line or in a profile.
 pub fn parse_id(s: &str) -> Result<String, String> {
     let s = s.trim();
+    if let Some(r) = parse_board(s) {
+        return r;
+    }
     let hex = |p: &str| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit());
     let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     let ok = match (s.split_once(':'), s.split_once('-')) {
@@ -68,7 +130,10 @@ pub fn parse_id(s: &str) -> Result<String, String> {
     if ok {
         Ok(s.to_ascii_lowercase())
     } else {
-        Err(format!("{s:?}: not vendor:product (046d:c52b) or a port (1-4)"))
+        Err(format!(
+            "{s:?}: not vendor:product (046d:c52b), a port (1-4) or one of {}",
+            BOARD.join(", ")
+        ))
     }
 }
 
@@ -89,8 +154,28 @@ fn kind(class: u8, subclass: u8, protocol: u8) -> &'static str {
     }
 }
 
-/// The devices that can be shared from here.
+/// The devices that can be shared from here, and the parts of this computer that can pass
+/// for one.
 pub async fn list() -> io::Result<Vec<Local>> {
+    let usb = list_usb().await;
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let mut board = tokio::task::spawn_blocking(board::list).await?;
+        match usb {
+            Ok(l) => {
+                board.splice(..0, l);
+                Ok(board)
+            }
+            // What stops USB devices (no usbipd-win) does not stop these.
+            Err(e) if board.is_empty() => Err(e),
+            Err(_) => Ok(board),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    usb
+}
+
+async fn list_usb() -> io::Result<Vec<Local>> {
     #[cfg(target_os = "linux")]
     return tokio::task::spawn_blocking(sysfs::list).await?;
     #[cfg(not(target_os = "linux"))]
@@ -224,12 +309,23 @@ pub fn wait_until_back() {
         .wait_timeout_while(away, Duration::from_secs(3), |n| *n > 0);
 }
 
+/// A device that this program runs itself.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+enum Own {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    Usb(usbfs::Device),
+    #[cfg(any(target_os = "linux", windows))]
+    Board(board::Device),
+}
+
 /// Runs a device of ours until `stream` ends or the future is dropped, on a thread of its
 /// own: resetting a device takes the kernel some time, and nothing else should wait for it.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// `opened` gets its name.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 async fn run_own(
-    open: impl FnOnce() -> io::Result<usbfs::Device> + Send + 'static,
+    open: impl FnOnce() -> io::Result<Own> + Send + 'static,
     mux: &Mux,
+    opened: impl FnOnce(&str),
 ) -> io::Result<()> {
     /// Counts as away until dropped, which is after the device is.
     struct Away;
@@ -242,7 +338,14 @@ async fn run_own(
     *AWAY.0.lock().unwrap() += 1;
     let away = Away;
     let device = tokio::task::spawn_blocking(open).await??;
-    let stream = mux.open(&Target::Usb(device.info.clone())).await?;
+    let info = match &device {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Own::Usb(d) => d.info.clone(),
+        #[cfg(any(target_os = "linux", windows))]
+        Own::Board(d) => d.info(),
+    };
+    opened(&info.name);
+    let stream = mux.open(&Target::Usb(info)).await?;
     let (_stop, stopped) = tokio::sync::oneshot::channel();
     let (result, ended) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -252,7 +355,16 @@ async fn run_own(
             let r = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .and_then(|rt| rt.block_on(usbfs::serve(device, stream, stopped)));
+                .and_then(|rt| {
+                    rt.block_on(async {
+                        match device {
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            Own::Usb(d) => usbfs::serve(d, stream, stopped).await,
+                            #[cfg(any(target_os = "linux", windows))]
+                            Own::Board(d) => d.serve(stream, stopped).await,
+                        }
+                    })
+                });
             let _ = result.send(r);
         })?;
     ended.await.map_err(io::Error::other)?
@@ -410,8 +522,8 @@ impl Shares {
             #[cfg(target_os = "android")]
             {
                 this.set(&id, None, State::Active);
-                let open = move || usbfs::Device::take(fd.try_clone()?, &name);
-                let why = match run_own(open, &mux).await {
+                let open = move || usbfs::Device::take(fd.try_clone()?, &name).map(Own::Usb);
+                let why = match run_own(open, &mux, |_| {}).await {
                     Ok(()) => "the server let it go".to_owned(),
                     Err(e) => e.to_string(),
                 };
@@ -419,9 +531,26 @@ impl Shares {
             }
             #[cfg(not(target_os = "android"))]
             let mut failures = 0u32;
+            #[cfg(any(target_os = "linux", windows))]
+            while is_board(&id) {
+                let which = id.clone();
+                let opened = |name: &str| {
+                    info!(device = name, "Sharing a part of this computer as a USB device");
+                    this.set(&id, Some(name), State::Active);
+                };
+                match run_own(move || board::take(&which).map(Own::Board), &mux, opened).await {
+                    Ok(()) => failures = 0,
+                    Err(e) => {
+                        warn!(device = id, %e, "Not shared");
+                        this.set(&id, None, State::Failed(e.to_string()));
+                        failures += 1;
+                    }
+                }
+                tokio::time::sleep(LOOK_AGAIN * (1 << failures.min(5))).await;
+            }
             #[cfg(not(target_os = "android"))]
             loop {
-                let found = match list().await {
+                let found = match list_usb().await {
                     Ok(l) => l.into_iter().find(|d| d.is(&id)),
                     Err(e) => {
                         this.set(&id, None, State::Failed(e.to_string()));
@@ -439,7 +568,7 @@ impl Shares {
                 #[cfg(target_os = "linux")]
                 let r = {
                     let d = d.clone();
-                    run_own(move || sysfs::open(&d), &mux).await
+                    run_own(move || sysfs::open(&d).map(Own::Usb), &mux, |_| {}).await
                 };
                 #[cfg(not(target_os = "linux"))]
                 let r = usbip::share(&d, &mux).await;
@@ -517,5 +646,34 @@ mod tests {
             kind: "device",
         };
         assert!(d.is("046d:c52b") && d.is("1-4") && !d.is("1-4.1"));
+    }
+
+    #[test]
+    fn parts_of_the_computer() {
+        for (given, whole) in [
+            ("bluetooth", "bluetooth:hci0"),
+            ("Bluetooth:hci1", "bluetooth:hci1"),
+            ("camera", "camera:0"),
+            ("serial:ttyAMA0", "serial:/dev/ttyAMA0"),
+            ("serial:/dev/pts/3", "serial:/dev/pts/3"),
+            ("i2c:/dev/i2c-1", "i2c:1"),
+            ("gpio:gpiochip0=17+27", "gpio:0=17+27"),
+            ("disk:C:\\Images\\A.img", "disk:C:\\Images\\A.img"),
+        ] {
+            assert_eq!(parse_id(given).unwrap(), whole);
+            assert!(is_board(whole));
+        }
+        for bad in ["i2c", "gpio:0=", "gpio:x", "camera:front", "serial", "disk:", "bluetooth:x"] {
+            assert!(parse_id(bad).is_err(), "{bad}");
+        }
+        // A real adapter of the kind that one of them passes for.
+        let d = Local {
+            bus_id: "i2c:1".into(),
+            name: "x".into(),
+            vendor: 0x403,
+            product: 0xc631,
+            kind: "I2C bus",
+        };
+        assert!(d.is("i2c:1") && !d.is("0403:c631"));
     }
 }
