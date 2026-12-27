@@ -637,6 +637,15 @@ pub fn another(
     }))
 }
 
+/// The CUDA context of a GPU. Without NVIDIA's driver it is an error: cudarc would panic.
+pub fn cuda_context(gpu: usize) -> Result<Arc<CudaContext>> {
+    // SAFETY: only tries to load the driver's library, by its name.
+    if !unsafe { cudarc::driver::sys::is_culib_present() } {
+        bail!("there is no NVIDIA driver");
+    }
+    CudaContext::new(gpu).context("creating the CUDA context")
+}
+
 /// The backend for `choice`, and the CUDA context when NVENC is used (the capture then
 /// imports DMA-BUFs onto it).
 pub fn select(
@@ -648,7 +657,7 @@ pub fn select(
 ) -> Result<Selected> {
     let node = render_node.unwrap_or_else(default_render_node);
     let nvenc = || -> Result<Selected> {
-        let ctx = CudaContext::new(gpu).context("creating the CUDA context")?;
+        let ctx = cuda_context(gpu)?;
         let b = Nvenc::new(Arc::clone(&ctx), fps, bitrate)?;
         Ok((Box::new(b), Some(ctx)))
     };

@@ -57,6 +57,8 @@ mod winaudio;
 #[cfg(target_os = "windows")]
 mod winclip;
 #[cfg(target_os = "windows")]
+mod clipreader;
+#[cfg(target_os = "windows")]
 mod wincuda;
 #[cfg(target_os = "windows")]
 mod wind3d;
@@ -369,6 +371,10 @@ enum ServiceAction {
     /// Install the service and start it (again, if it was installed). The arguments after
     /// `--` are those of `serve`, e.g. `service install -- serve --user me --password ...`.
     Install {
+        /// Let clients send Ctrl+Alt+Del: changes the Windows policy that keeps services from
+        /// it (SoftwareSASGeneration), until the service is uninstalled.
+        #[arg(long)]
+        ctrl_alt_del: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
@@ -379,7 +385,14 @@ enum ServiceAction {
     Run,
     /// The host in the console session, started by the service.
     #[command(hide = true)]
-    Helper,
+    Helper {
+        /// The service's event that asks for Ctrl+Alt+Del, as an inherited handle.
+        #[arg(long)]
+        ask_sas: isize,
+    },
+    /// Writes the user's clipboard to the standard output, for the helper.
+    #[command(hide = true)]
+    Clipboard,
 }
 
 #[tokio::main]
@@ -398,9 +411,9 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let command = match command {
         Command::Service {
-            action: ServiceAction::Helper,
+            action: ServiceAction::Helper { ask_sas },
         } => {
-            winservice::set_helper();
+            winservice::set_helper(ask_sas);
             let args = winservice::helper_args()?;
             Cli::try_parse_from(std::iter::once("glidedesk-host".to_string()).chain(args))?.command
         }
@@ -635,7 +648,7 @@ async fn main() -> Result<()> {
 #[cfg(target_os = "windows")]
 fn service(action: ServiceAction) -> Result<()> {
     match action {
-        ServiceAction::Install { mut args } => {
+        ServiceAction::Install { ctrl_alt_del, mut args } => {
             let parsed = Cli::try_parse_from(
                 std::iter::once("glidedesk-host".to_string()).chain(args.iter().cloned()),
             )?;
@@ -656,11 +669,12 @@ fn service(action: ServiceAction) -> Result<()> {
             {
                 args.extend(["--password".to_string(), p]);
             }
-            winservice::install(&args)
+            winservice::install(&args, ctrl_alt_del)
         }
         ServiceAction::Uninstall => winservice::uninstall(),
         ServiceAction::Run => winservice::run(),
-        ServiceAction::Helper => anyhow::bail!("`service helper` is started by the service"),
+        ServiceAction::Clipboard => clipreader::print(),
+        ServiceAction::Helper { .. } => anyhow::bail!("`service helper` is started by the service"),
     }
 }
 
@@ -695,7 +709,7 @@ async fn encode_test(
     let session = mutter::Session::start(&conn, mutter::CursorMode::Embedded).await?;
     let (tx, rx) = capture::latest_frame();
     let (cursor, _cursor_rx) = tokio::sync::watch::channel(None);
-    let ctx = cudarc::driver::CudaContext::new(gpu)?;
+    let ctx = encoder::cuda_context(gpu)?;
     let cap = capture::Capture::start(
         session.node_id,
         w,

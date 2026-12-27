@@ -8,8 +8,9 @@
 //! session changes (signing out, switching users, a Remote Desktop connection taking the
 //! console) the helper is stopped and started again in the new one; if it exits, it is
 //! started again, waiting longer each time it fails quickly. A job object ends the helper
-//! with the service. Ctrl+Alt+Del cannot be sent: SendInput does not make the secure
-//! attention sequence (`SendSAS` would, with the policy that allows services to).
+//! with the service. Ctrl+Alt+Del needs `SendSAS` (SendInput does not make the secure
+//! attention sequence), which works from session 0 only and with the policy that lets services do
+//! it (`service install --ctrl-alt-del` sets it): the helper asks the service with an event.
 //!
 //! The `serve` arguments are kept in `%ProgramData%\glidedesk\service.args`, one per line
 //! (they hold the password), and both processes log to `%ProgramData%\glidedesk\host.log`;
@@ -25,7 +26,7 @@ use std::io::Write as _;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -57,6 +58,12 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+};
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, ControlService, CreateServiceW, DeleteService,
@@ -84,7 +91,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
 };
-use windows::core::{Owned, PCWSTR, PWSTR, w};
+use windows::core::{Owned, PCWSTR, PWSTR, s, w};
 
 const NAME: PCWSTR = w!("glidedesk");
 const DISPLAY_NAME: PCWSTR = w!("glidedesk host");
@@ -104,8 +111,12 @@ const RESTART_LAST: Duration = Duration::from_secs(60);
 
 /// Set in the helper (`service helper`).
 static HELPER: AtomicBool = AtomicBool::new(false);
+/// In the helper, the service's event to ask for Ctrl+Alt+Del, inherited.
+static ASK_SAS: AtomicIsize = AtomicIsize::new(0);
 
-pub fn set_helper() {
+/// `ask_sas`: the event given in the command line.
+pub fn set_helper(ask_sas: isize) {
+    ASK_SAS.store(ask_sas, Ordering::Relaxed);
     HELPER.store(true, Ordering::Relaxed);
 }
 
@@ -301,10 +312,89 @@ fn install_program() -> Result<PathBuf> {
     }
 }
 
+/// Where Windows keeps who may send Ctrl+Alt+Del: nobody (0, or none), services (1),
+/// accessibility programs (2) or both (3).
+const POLICIES: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+const SAS_POLICY: PCWSTR = w!("SoftwareSASGeneration");
+
+fn sas_policy() -> u32 {
+    let (mut value, mut len) = (0u32, 4u32);
+    // SAFETY: a buffer for a DWORD, with its size.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            POLICIES,
+            SAS_POLICY,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut len),
+        )
+    };
+    if r.is_ok() { value } else { 0 }
+}
+
+fn set_sas_policy(value: u32) -> Result<()> {
+    // SAFETY: the value is a DWORD, alive for the call.
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            POLICIES,
+            SAS_POLICY,
+            REG_DWORD.0,
+            Some((&raw const value).cast()),
+            4,
+        )
+    }
+    .ok()
+    .context("changing the policy for Ctrl+Alt+Del")
+}
+
+/// Holds the policy there was before [`install`] changed it.
+fn sas_before() -> PathBuf {
+    data_dir().join("sas.before")
+}
+
+/// Has the service send Ctrl+Alt+Del: from the helper, which is not in its session, nothing
+/// would happen.
+pub fn secure_attention() -> Result<()> {
+    if !is_helper() {
+        bail!("only the service can send Ctrl+Alt+Del");
+    }
+    if sas_policy() & 1 == 0 {
+        bail!("Windows does not let services send Ctrl+Alt+Del: `service install --ctrl-alt-del`");
+    }
+    let event = HANDLE(ASK_SAS.load(Ordering::Relaxed) as *mut c_void);
+    // SAFETY: the service's event, inherited for this and never closed.
+    unsafe { SetEvent(event) }.context("asking the service for Ctrl+Alt+Del")
+}
+
+/// Sends Ctrl+Alt+Del to the console session; in the service.
+fn send_sas() -> Result<()> {
+    // SAFETY: a library of the system's folder and the signature its header gives.
+    unsafe {
+        let dll = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .context("loading sas.dll")?;
+        let send = GetProcAddress(dll, s!("SendSAS")).context("no SendSAS in sas.dll")?;
+        let send: unsafe extern "system" fn(as_user: i32) = std::mem::transmute(send);
+        // It returns nothing.
+        send(0);
+    }
+    info!("Ctrl+Alt+Del sent");
+    Ok(())
+}
+
 /// Registers the service (or updates it), saves the arguments and starts it.
-pub fn install(args: &[String]) -> Result<()> {
+/// `ctrl_alt_del`: allows services to send it.
+pub fn install(args: &[String], ctrl_alt_del: bool) -> Result<()> {
     let text = args_file(args)?;
     private_dir(&data_dir())?;
+    let policy = sas_policy();
+    if ctrl_alt_del && policy & 1 == 0 {
+        create_private(&sas_before(), FILE_GENERIC_WRITE.0, false)?
+            .write_all(policy.to_string().as_bytes())?;
+        set_sas_policy(policy | 1)?;
+    }
     let path = args_path();
     create_private(&path, FILE_GENERIC_WRITE.0, false)?
         .write_all(text.as_bytes())
@@ -448,6 +538,10 @@ pub fn uninstall() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!(%e, "Removing the service's arguments"),
     }
+    if let Ok(before) = std::fs::read_to_string(sas_before()) {
+        set_sas_policy(before.trim().parse().unwrap_or(0))?;
+        let _ = std::fs::remove_file(sas_before());
+    }
     // Its program too, unless that is what is running now.
     let program = program_path()?;
     if program.exists() && std::fs::remove_file(&program).is_err() {
@@ -487,6 +581,8 @@ struct Events {
     stop: HANDLE,
     /// Auto reset: a console session came or went.
     session: HANDLE,
+    /// Auto reset, inherited by the helper: it wants Ctrl+Alt+Del sent.
+    sas: HANDLE,
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
@@ -558,11 +654,17 @@ impl Status {
 }
 
 fn serve() -> Result<()> {
+    let inherited = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        bInheritHandle: true.into(),
+        ..Default::default()
+    };
     // SAFETY: unnamed events with default security.
     let events: &'static Events = unsafe {
         Box::leak(Box::new(Events {
             stop: CreateEventW(None, true, false, PCWSTR::null())?,
             session: CreateEventW(None, false, false, PCWSTR::null())?,
+            sas: CreateEventW(Some(&inherited), false, false, PCWSTR::null())?,
         }))
     };
     // SAFETY: the handler and its context live as long as the process.
@@ -629,7 +731,7 @@ fn supervise(events: &Events, log: &File, stopping: impl Fn()) {
             delay = Duration::from_secs(1);
             continue;
         }
-        let helper = match Helper::start(session, log) {
+        let helper = match Helper::start(session, log, events.sas) {
             Ok(h) => h,
             Err(e) => {
                 warn!(
@@ -689,13 +791,17 @@ struct Helper {
 }
 
 impl Helper {
-    fn start(session: u32, log: &File) -> Result<Self> {
+    fn start(session: u32, log: &File, sas: HANDLE) -> Result<Self> {
         let token = session_token(session)?;
         let job = kill_on_close_job()
             .map_err(|e| warn!(error = format!("{e:#}"), "No job object for the host"))
             .ok();
         let exe = std::env::current_exe().context("finding this program")?;
-        let mut command = wide(&format!("\"{}\" service helper", exe.display()));
+        let mut command = wide(&format!(
+            "\"{}\" service helper --ask-sas {}",
+            exe.display(),
+            sas.0 as isize
+        ));
         // Its own folder rather than System32, where services start.
         let dir = exe.parent().map(wide_path);
         let mut desktop = wide(r"winsta0\default");
@@ -710,8 +816,8 @@ impl Helper {
         };
         let mut info = PROCESS_INFORMATION::default();
         // SAFETY: the buffers outlive the call; the token is a primary token for the
-        // session. Handles are inherited: the log is the only inheritable one this process
-        // opens. Suspended until it is in the job.
+        // session. Handles are inherited: the log and the event are the only inheritable
+        // ones this process opens. Suspended until it is in the job.
         unsafe {
             CreateProcessAsUserW(
                 Some(*token),
@@ -747,7 +853,7 @@ impl Helper {
 
     fn wait(&self, events: &Events, session: u32) -> Outcome {
         loop {
-            let handles = [events.stop, *self.process, events.session];
+            let handles = [events.stop, *self.process, events.session, events.sas];
             // SAFETY: live handles.
             let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
             match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
@@ -761,6 +867,11 @@ impl Helper {
                 // SAFETY: no preconditions.
                 2 if unsafe { WTSGetActiveConsoleSessionId() } != session => {
                     return Outcome::SessionChanged;
+                }
+                3 => {
+                    if let Err(e) = send_sas() {
+                        warn!(error = format!("{e:#}"), "No Ctrl+Alt+Del");
+                    }
                 }
                 2 => debug!("Session event; the console session is the same"),
                 _ => {

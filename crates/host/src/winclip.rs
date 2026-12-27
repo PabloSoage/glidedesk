@@ -27,11 +27,20 @@ use tracing::{debug, info, warn};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 use crate::clipform;
+use crate::clipreader;
 use crate::filecopy::{self, Download, Offer};
 use crate::userfiles::as_user;
 
 /// How often the clipboard is checked for changes.
 const POLL: Duration = Duration::from_millis(250);
+
+/// How long after a change it is read: a program that is still copying fails if someone else
+/// has the clipboard open.
+const SETTLE: Duration = Duration::from_millis(50);
+
+/// Times that a copy is tried again when nothing can be read of it: another program may have
+/// the clipboard open.
+const READ_AGAIN: u32 = 4;
 
 /// Files from the RDP client fetched at once at most (bigger copies are left alone).
 const MAX_EAGER_BYTES: u64 = 4 << 30;
@@ -133,6 +142,8 @@ fn run(
     // the one asked), and what has arrived.
     let mut to_ask: Vec<(Form, ClipboardFormatId)> = Vec::new();
     let mut arrived = Content::default();
+    // A copy that could not be read yet: its sequence number and the times left to try.
+    let mut unread: Option<(u32, u32)> = None;
     loop {
         match rx.recv_timeout(POLL) {
             Ok(Msg::Copied { mut forms, files }) => {
@@ -226,7 +237,7 @@ fn run(
             Ok(Msg::Native(content)) => seen = set(&mut clipboard, &content),
             Ok(Msg::NativeFiles(paths)) => {
                 download = None;
-                if let Err(e) = clipboard.set().file_list(&paths) {
+                if let Err(e) = local::write_files(&mut clipboard, &paths) {
                     warn!(%e, "Could not put the files on the Windows clipboard");
                 }
                 seen = sequence();
@@ -234,7 +245,7 @@ fn run(
             Ok(Msg::DataRequest(format)) => {
                 let form = clipform::requested(format);
                 let content = form
-                    .map(|_| local::read(&mut clipboard))
+                    .map(|_| clipreader::read(&mut clipboard).content)
                     .unwrap_or_default();
                 let data = match form {
                     Some(Form::Text) => content.text.map(String::into_bytes),
@@ -255,13 +266,20 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let now = sequence();
-        if now == seen {
+        unread = unread.filter(|(of, _)| *of == now);
+        if now == seen && unread.is_none() {
             continue;
         }
-        seen = now;
-        if let Ok(paths) = clipboard.get().file_list()
-            && !paths.is_empty()
-        {
+        if now != seen {
+            std::thread::sleep(SETTLE);
+            seen = sequence();
+        }
+        let clipreader::Copied {
+            files: paths,
+            content,
+        } = clipreader::read(&mut clipboard);
+        if !paths.is_empty() {
+            unread = None;
             if files_to_native.receiver_count() > 0 {
                 let _ = files_to_native.send(paths.clone());
             }
@@ -278,10 +296,15 @@ fn run(
             }
             continue;
         }
-        let content = local::read(&mut clipboard);
         if content.is_empty() {
+            let left = unread.map_or(READ_AGAIN, |(_, left)| left - 1);
+            unread = (left > 0).then_some((seen, left));
+            if left == 0 {
+                debug!("Nothing to read on the Windows clipboard");
+            }
             continue;
         }
+        unread = None;
         debug!("Windows clipboard changed");
         let forms = [
             (Form::Text, content.text.is_some()),
@@ -314,7 +337,7 @@ fn step_download(
                 items = d.top.len(),
                 "The client's files are here"
             );
-            if let Err(e) = clipboard.set().file_list(&d.top) {
+            if let Err(e) = local::write_files(clipboard, &d.top) {
                 warn!(%e, "Could not put the files on the Windows clipboard");
             }
             Some(sequence())

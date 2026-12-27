@@ -28,7 +28,7 @@ arboard = { version = "3", default-features = false, features = ["image-data"], 
 
 # Both tell when something is copied.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_DataExchange"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"], optional = true }
 
 [target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 x11rb = { version = "0.13", features = ["xfixes"], optional = true }

@@ -7,6 +7,7 @@
 //! thread moves to the input desktop and duplicates the output again until it works. A user
 //! program cannot capture or drive the secure desktop: the service can (`winservice`).
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -353,7 +354,10 @@ pub fn start(
         },
         frames: rx,
         cursor: cursor_rx,
-        input: WinInput { bounds },
+        input: WinInput {
+            bounds,
+            held: AtomicU8::new(0),
+        },
         display,
     })
 }
@@ -857,6 +861,30 @@ fn keysym_char(sym: u32) -> Option<char> {
 
 pub struct WinInput {
     bounds: Bounds,
+    /// Of Ctrl (left and right) and Alt, a bit for each that is down.
+    held: AtomicU8,
+}
+
+impl WinInput {
+    /// Follows Ctrl and Alt; whether this key is the end of Ctrl+Alt+Del.
+    fn secure_attention(&self, code: u32, down: bool) -> bool {
+        let bit = match code {
+            29 => 1,
+            97 => 2,
+            56 => 4,
+            111 => {
+                let held = self.held.load(Ordering::Relaxed);
+                return down && held & 3 != 0 && held & 4 != 0;
+            }
+            _ => return false,
+        };
+        if down {
+            self.held.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.held.fetch_and(!bit, Ordering::Relaxed);
+        }
+        false
+    }
 }
 
 fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -978,6 +1006,10 @@ impl InputBackend for WinInput {
         match *ev {
             // Pause has no plain make code (E1 1D 45): send it as a virtual key.
             Input::Key(119, down) => send(&[key_input(VK_PAUSE, 0, up(down))]),
+            // SendInput cannot make it.
+            Input::Key(code, down) if self.secure_attention(code, down) => {
+                crate::winservice::secure_attention()
+            }
             Input::Key(code, down) => {
                 let Some((scan, extended)) = evdev_to_scancode(code) else {
                     debug!(code, "No scan code for this key");

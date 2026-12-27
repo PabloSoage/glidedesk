@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use super::names;
 use super::wire::{self, Answer, Attr, Change, Fault, Hello, Kind, MOST, Op, Result, Space, Welcome, When};
 
-pub const CASE_SENSITIVE: bool = cfg!(not(windows));
+// (Android's shared storage is not.)
+pub const CASE_SENSITIVE: bool = cfg!(not(any(windows, target_os = "android")));
 /// Files and lists open at once.
 const OPEN: usize = 4096;
 /// Names in an answer to `More`.

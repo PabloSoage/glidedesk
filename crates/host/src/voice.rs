@@ -1,5 +1,7 @@
 //! The client's microphone in the session (protocol version 7): 48 kHz mono S16 from the
-//! network, played by a source of the session's sound server.
+//! network, played by a source of the session's sound server: PipeWire's, or a pipe that
+//! PulseAudio reads (Termux, older desktops). Windows has no such sources without a driver: there
+//! it is played into a virtual cable, if one is installed.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -34,7 +36,6 @@ impl Queue {
     }
 
     /// Fills `out` with S16LE samples, silence when there are none.
-    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
     pub fn fill(&self, out: &mut [u8]) {
         let mut q = self.0.lock().unwrap();
         q.playing |= q.waiting.len() >= START;
@@ -53,21 +54,329 @@ impl Queue {
 /// A microphone of the session; it is gone when this is dropped.
 pub struct Voice {
     pub queue: Queue,
+    #[cfg(unix)]
+    _source: Source,
+    #[cfg(windows)]
+    _cable: cable::Stop,
+}
+
+/// Ends when dropped.
+#[cfg(unix)]
+#[allow(dead_code)]
+enum Source {
     #[cfg(feature = "gnome")]
-    _stop: pipewire_source::Stop,
+    PipeWire(pipewire_source::Stop),
+    Pulse(pulse_source::Pipe),
 }
 
 impl Voice {
-    #[cfg(feature = "gnome")]
+    #[cfg(unix)]
     pub fn start() -> anyhow::Result<Self> {
         let queue = Queue::default();
-        let _stop = pipewire_source::start(queue.clone())?;
-        Ok(Self { queue, _stop })
+        #[cfg(feature = "gnome")]
+        match pipewire_source::start(queue.clone()) {
+            Ok(s) => {
+                return Ok(Self {
+                    queue,
+                    _source: Source::PipeWire(s),
+                });
+            }
+            Err(e) => tracing::debug!(error = format!("{e:#}"), "No PipeWire: trying PulseAudio"),
+        }
+        let _source = Source::Pulse(pulse_source::start(queue.clone())?);
+        Ok(Self { queue, _source })
     }
 
-    #[cfg(not(feature = "gnome"))]
+    #[cfg(windows)]
     pub fn start() -> anyhow::Result<Self> {
-        anyhow::bail!("only servers with PipeWire take the microphone")
+        let queue = Queue::default();
+        let _cable = cable::start(queue.clone())?;
+        Ok(Self { queue, _cable })
+    }
+}
+
+/// The output of a virtual sound cable: what plays there, programs record from its other end.
+#[cfg(windows)]
+mod cable {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use anyhow::{Context, Result, bail};
+    use tracing::{debug, info, warn};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioClient,
+        IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
+        WAVEFORMATEX, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STGM_READ,
+    };
+
+    use super::{MS, Queue};
+    use crate::sound::RATE;
+
+    /// Outputs with an input at the other end, as their names start: VB-Cable and Steam's.
+    const CABLES: [&str; 2] = ["CABLE Input", "Speakers (Steam Streaming Microphone)"];
+    /// Sound kept in the device, in milliseconds.
+    const AHEAD: usize = 30;
+
+    /// Ends the thread when dropped.
+    pub struct Stop(Arc<AtomicBool>);
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    struct Cable {
+        client: IAudioClient,
+        render: IAudioRenderClient,
+        /// Frames that fit.
+        size: usize,
+    }
+
+    fn name(device: &IMMDevice) -> windows::core::Result<String> {
+        // SAFETY: a COM call that hands over the value, which frees itself.
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ)?;
+            Ok(store.GetValue(&PKEY_Device_FriendlyName)?.to_string())
+        }
+    }
+
+    fn open() -> Result<(Cable, String)> {
+        // SAFETY: COM calls on this thread, which stays in the multithreaded apartment.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let outputs = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            // The session's sound is taken from the default output: they would hear themselves.
+            let default = devices
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .and_then(|d| Ok(d.GetId()?.to_hstring()))
+                .ok();
+            let (mut found, mut taken) = (None, None);
+            for i in 0..outputs.GetCount()? {
+                let device = outputs.Item(i)?;
+                let name = name(&device).unwrap_or_default();
+                if CABLES.iter().any(|c| name.starts_with(c)) {
+                    if default.is_some() && default == device.GetId().map(|id| id.to_hstring()).ok()
+                    {
+                        taken = Some(name);
+                        continue;
+                    }
+                    found = Some((device, name));
+                    break;
+                }
+            }
+            let Some((device, name)) = found else {
+                if let Some(name) = taken {
+                    bail!(
+                        "{name} is the server's default output: choose another one for its sound"
+                    );
+                }
+                bail!("Windows needs a virtual sound cable for the microphone, such as VB-Cable");
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: RATE * 2,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            // 100 ms of buffer (in 100 ns units).
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    1_000_000,
+                    0,
+                    &format,
+                    None,
+                )
+                .with_context(|| format!("opening {name}"))?;
+            let render = client.GetService()?;
+            let size = client.GetBufferSize()? as usize;
+            client.Start()?;
+            Ok((Cable { client, render, size }, name))
+        }
+    }
+
+    impl Cable {
+        /// Tops up what the device has waiting.
+        fn play(&self, queue: &Queue) -> windows::core::Result<()> {
+            // SAFETY: the buffer is written within the frames asked for, and then released.
+            unsafe {
+                let waiting = self.client.GetCurrentPadding()? as usize;
+                let frames = (AHEAD * MS).min(self.size).saturating_sub(waiting);
+                if frames > 0 {
+                    let data = self.render.GetBuffer(frames as u32)?;
+                    queue.fill(std::slice::from_raw_parts_mut(data, frames * 2));
+                    self.render.ReleaseBuffer(frames as u32, 0)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Cable {
+        fn drop(&mut self) {
+            // SAFETY: stopping a started client.
+            let _ = unsafe { self.client.Stop() };
+        }
+    }
+
+    pub fn start(queue: Queue) -> Result<Stop> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("microphone".into())
+            .spawn(move || {
+                let cable = match open() {
+                    Ok((cable, name)) => {
+                        let _ = ready_tx.send(Ok(name));
+                        cable
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while !stopped.load(Ordering::Relaxed) {
+                    if let Err(e) = cable.play(&queue) {
+                        warn!(%e, "The microphone's cable stopped");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                debug!("Microphone gone");
+            })?;
+        let name = ready.recv().context("the microphone's thread ended")??;
+        info!(cable = name, "Playing the client's microphone into a virtual cable");
+        Ok(Stop(stop))
+    }
+}
+
+/// A source that PulseAudio reads from a pipe (`module-pipe-source`).
+#[cfg(unix)]
+mod pulse_source {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+    use tracing::{debug, info};
+
+    use super::{MS, Queue};
+
+    const NAME: &str = "glidedesk_microphone";
+    const BLOCK: usize = 10;
+
+    /// The source, taken away when dropped.
+    pub struct Pipe {
+        module: String,
+        /// The input there was before.
+        before: Option<String>,
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+    }
+
+    fn pactl(args: &[&str]) -> Result<String> {
+        let o = Command::new("pactl").args(args).output().context("starting pactl (PulseAudio)")?;
+        if !o.status.success() {
+            bail!("PulseAudio: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    }
+
+    pub fn start(queue: Queue) -> Result<Pipe> {
+        // Only this user can look in: it is what they say.
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let path = dir.join(format!("glidedesk-microphone-{}", std::process::id()));
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: a path that ends in zero.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("making a pipe for the microphone");
+        }
+        let mut pipe = Pipe {
+            module: String::new(),
+            before: pactl(&["get-default-source"]).ok(),
+            path,
+            stop: Arc::default(),
+        };
+        // Of a host that was killed.
+        for l in pactl(&["list", "short", "modules"]).unwrap_or_default().lines() {
+            if let Some((id, _)) = l.split_once('\t')
+                && l.contains(&format!("source_name={NAME}"))
+            {
+                let _ = pactl(&["unload-module", id]);
+            }
+        }
+        pipe.module = pactl(&[
+            "load-module",
+            "module-pipe-source",
+            &format!("source_name={NAME}"),
+            &format!("file={}", pipe.path.display()),
+            "format=s16le",
+            "rate=48000",
+            "channels=1",
+            "source_properties=device.description=Client-microphone-(glidedesk)",
+        ])?;
+        // Read and write, so that opening does not wait for the other end; without waiting for
+        // room either, as what does not fit is late.
+        let mut out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe.path)?;
+        // As little as there can be waiting in it: 43 ms.
+        // SAFETY: a descriptor of ours; failing leaves it larger.
+        unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        let stop = Arc::clone(&pipe.stop);
+        std::thread::Builder::new()
+            .name("microphone".into())
+            .spawn(move || {
+                let mut block = [0; BLOCK * MS * 2];
+                let mut next = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    queue.fill(&mut block);
+                    // With nobody recording the pipe fills up, and the rest is dropped.
+                    let _ = out.write(&block);
+                    next += Duration::from_millis(BLOCK as u64);
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+                debug!("Microphone gone");
+            })?;
+        pactl(&["set-default-source", NAME])?;
+        info!("The client's microphone is the default input");
+        Ok(pipe)
+    }
+
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if !self.module.is_empty() {
+                if let Some(b) = &self.before {
+                    let _ = pactl(&["set-default-source", b]);
+                }
+                let _ = pactl(&["unload-module", &self.module]);
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

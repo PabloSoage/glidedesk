@@ -87,9 +87,22 @@ struct Args {
     /// stderr.
     #[arg(long, value_name = "FILE")]
     copy_picture: Option<std::path::PathBuf>,
+    /// Press these keys together, as scan codes in hexadecimal: `1d+38+e053` is
+    /// Ctrl+Alt+Del. Repeatable, a second from one to the next.
+    #[arg(long, value_name = "KEYS", value_parser = chord)]
+    press: Vec<Chord>,
     /// With --native: a 440 Hz tone as the microphone.
     #[arg(long)]
     tone: bool,
+}
+
+/// Scan codes, and whether they are extended.
+#[derive(Clone)]
+struct Chord(Vec<(u16, bool)>);
+
+fn chord(s: &str) -> Result<Chord, std::num::ParseIntError> {
+    let key = |k| u16::from_str_radix(k, 16).map(|c| (c & 0xff, c > 0xff));
+    s.split('+').map(key).collect::<Result<_, _>>().map(Chord)
 }
 
 /// The video of one monitor other than monitor 0.
@@ -268,6 +281,22 @@ async fn main() -> Result<()> {
                 }.to_le_bytes());
                 if tx.send(Input::Voice(pcm.collect())).is_err() {
                     break;
+                }
+            }
+        });
+    }
+    if !a.press.is_empty() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            for Chord(keys) in a.press {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let down = keys.iter().map(|k| (k, true));
+                for (&(scancode, extended), pressed) in down.chain(keys.iter().rev().map(|k| (k, false))) {
+                    let _ = tx.send(Input::Key {
+                        scancode,
+                        extended,
+                        pressed,
+                    });
                 }
             }
         });

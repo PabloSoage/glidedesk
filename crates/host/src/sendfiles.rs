@@ -167,7 +167,15 @@ mod platform {
                     continue;
                 }
             };
-            let pipe = open(&name, &sid, first)?;
+            // The one before takes a moment to go, and until then there is no other first one.
+            let pipe = match open(&name, &sid, first) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::debug!(error = format!("{e:#}"), "No pipe for `send` yet");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
             first = false;
             // Now and then a new one, for a user that signed in since.
             let wait = tokio::time::timeout(Duration::from_secs(60), pipe.connect()).await;

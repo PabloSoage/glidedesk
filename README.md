@@ -169,9 +169,9 @@ of every server and client follow below.
 | Desktop follows the window | FreeRDP: yes. `mstsc`: not yet | yes | yes |
 | Sound | yes | yes | yes (Opus) |
 | Clipboard | text, formatted text, pictures and files | the same (desktop and Android clients) | text |
-| Microphone | no | yes (desktop client, GNOME servers) | no |
+| Microphone | no | yes (desktop and Android clients; Windows servers with a virtual cable) | no |
 | Forwarded ports, USB devices, parts of the computer | no | yes (desktop client; USB on Android too) | no |
-| Folders and drives | not yet (see below) | yes, both ways (desktop client) | no |
+| Folders and drives | not yet (see below) | yes, both ways (from Android, the phone's) | no |
 | Printers | not yet (see below) | USB ones | no |
 | Pointer | drawn by the client | drawn by the client | drawn by the browser |
 
@@ -504,8 +504,9 @@ Android (Android: text, formatted text and files). `--no-clipboard` turns it off
 
 **Microphone.** `--microphone`, its box in the connection window, or Ctrl+Alt+M during the
 session: the session gets a microphone with this computer's sound, for calls and dictation,
-while it is on. For GNOME servers (Windows would need a virtual sound driver). Wear headphones:
-there is no echo cancellation.
+while it is on. Android has a button for it. Linux servers, GNOME and X11, make it the
+default input. Windows servers need a virtual cable, [VB-Cable](https://vb-audio.com/Cable/) for
+example (Steam's streaming microphone does too): choose its output as the microphone there. Wear headphones: the desktop client has no echo cancellation.
 
 **Sending files.** Drop files or folders on the client's window, or share them from any
 Android app to glidedesk, and they land in the server user's downloads folder. The other way,
@@ -524,7 +525,10 @@ Alt+Tab where the browser allows it (Chrome, Edge). Works on phones and tablets 
 Install `glidedesk-android.apk`, enter the server, user and password, and choose **Low
 latency** (native protocol, hardware HEVC/H.264 decoding, the phone's refresh rate) or plain
 RDP. Touch moves the pointer; the keyboard button opens the on-screen keyboard, the USB button
-plugs a device connected to the phone into the server, and other apps can share files to it.
+plugs a device connected to the phone into the server, the folder button mounts one of the
+phone's folders, or all its files, in the session (read-only if you want), the microphone button
+gives the session the phone's, and other apps can share files to it. The session stays open while
+you use another app, with a notification to disconnect it.
 
 ### Termux (Android) with termux-x11
 
@@ -607,6 +611,11 @@ also before anyone has signed in. From an administrator PowerShell:
 .\glidedesk-host-windows-x86_64.exe service install -- serve --user <you> --password '...' --bind 0.0.0.0:3392
 .\glidedesk-host-windows-x86_64.exe service uninstall
 ```
+
+`service install --ctrl-alt-del -- serve ...` also lets clients send Ctrl+Alt+Del, for computers
+that ask for it to sign in: in the desktop client it is Ctrl+Alt+End, as in Remote Desktop. It
+sets the Windows policy that allows it (`SoftwareSASGeneration`, for services), and uninstalling
+puts back the one there was.
 
 Everything after `--` is the `serve` command line; the service does not see your shell's
 environment, so give options as arguments (a `GLIDEDESK_PASSWORD` set in the shell is saved

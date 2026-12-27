@@ -190,6 +190,27 @@ impl Picture {
     }
 }
 
+/// The fragment that was copied, in Windows' `HTML Format`: a header with where it starts and
+/// ends, in bytes, and the page. Programs differ in how they pad the numbers and what they
+/// leave after the end.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(feature = "clipboard"), allow(dead_code))]
+fn fragment(raw: &[u8]) -> Option<String> {
+    let raw = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+    let number = |key: &[u8]| {
+        let at = raw.windows(key.len()).position(|w| w == key)? + key.len();
+        let digits: String = raw[at..]
+            .iter()
+            .map(|&b| char::from(b))
+            .skip_while(|&c| c == ' ')
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<usize>().ok()
+    };
+    let part = raw.get(number(b"StartFragment:")?..number(b"EndFragment:")?)?;
+    Some(String::from_utf8_lossy(part).trim().to_owned())
+}
+
 /// The clipboard of this computer.
 #[cfg(all(feature = "clipboard", not(target_os = "android")))]
 pub mod local {
@@ -203,6 +224,10 @@ pub mod local {
 
     /// How often the system is asked whether something was copied.
     const POLL: Duration = Duration::from_millis(250);
+
+    /// How long after a change it is read: a program that is still copying fails on Windows if
+    /// someone else has the clipboard open.
+    const SETTLE: Duration = Duration::from_millis(50);
 
     /// Something copied here.
     pub enum Copied {
@@ -236,7 +261,12 @@ pub mod local {
                 .spawn(move || {
                     loop {
                         std::thread::sleep(POLL);
-                        let copied = if changes.any() { take(&mut cb) } else { None };
+                        let copied = if changes.any() {
+                            std::thread::sleep(SETTLE);
+                            take(&mut cb)
+                        } else {
+                            None
+                        };
                         if !on_copy(copied) {
                             return;
                         }
@@ -253,7 +283,7 @@ pub mod local {
 
         pub fn set_files(&self, paths: &[PathBuf]) -> Result<(), String> {
             let mut cb = self.owner.lock().unwrap();
-            let put = || cb.set().file_list(paths).map_err(|e| e.to_string());
+            let put = || write_files(&mut cb, paths);
             self.ours.change(put)
         }
     }
@@ -274,7 +304,7 @@ pub mod local {
         let text = cb.get_text().ok().filter(|t| !t.is_empty());
         let png = if text.is_none() { picture(cb) } else { None };
         Content {
-            html: cb.get().html().ok().filter(|h| !h.is_empty()),
+            html: html(cb).filter(|h| !h.is_empty()),
             text,
             png,
         }
@@ -307,6 +337,129 @@ pub mod local {
             return Ok(());
         };
         done.map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(windows))]
+    fn html(cb: &mut arboard::Clipboard) -> Option<String> {
+        cb.get().html().ok()
+    }
+
+    /// Puts files there, for a file manager to paste.
+    #[cfg(not(windows))]
+    pub fn write_files(cb: &mut arboard::Clipboard, paths: &[PathBuf]) -> Result<(), String> {
+        cb.set().file_list(paths).map_err(|e| e.to_string())
+    }
+
+    #[cfg(windows)]
+    pub use system::write_files;
+    #[cfg(windows)]
+    use system::html;
+
+    /// What arboard does not do well on Windows: HTML that .NET wrote (it pads its numbers), and
+    /// files, which it adds to what was there before.
+    #[cfg(windows)]
+    mod system {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use windows_sys::Win32::Foundation::{GetLastError, GlobalFree};
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+            RegisterClipboardFormatW, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+        };
+
+        const CF_HDROP: u32 = 15;
+
+        /// The clipboard, opened: nobody else has it until this is dropped.
+        struct Open;
+
+        impl Open {
+            fn new() -> Result<Self, String> {
+                for _ in 0..20 {
+                    // SAFETY: no window; closed on drop.
+                    if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                        return Ok(Self);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("another program has the clipboard".into())
+            }
+        }
+
+        impl Drop for Open {
+            fn drop(&mut self) {
+                // SAFETY: opened by `new`.
+                unsafe { CloseClipboard() };
+            }
+        }
+
+        fn failed(what: &str) -> String {
+            // SAFETY: no preconditions.
+            format!("{what}: error {}", unsafe { GetLastError() })
+        }
+
+        fn format(name: &str) -> u32 {
+            let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            // SAFETY: a string that ends in zero.
+            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        }
+
+        pub fn html(_: &mut arboard::Clipboard) -> Option<String> {
+            let format = format("HTML Format");
+            let _open = Open::new().ok()?;
+            // SAFETY: the clipboard is open, and its memory is copied while it is locked.
+            let raw = unsafe {
+                let data = GetClipboardData(format);
+                let p = GlobalLock(data);
+                if data.is_null() || p.is_null() {
+                    return None;
+                }
+                let raw = std::slice::from_raw_parts(p.cast::<u8>(), GlobalSize(data)).to_vec();
+                GlobalUnlock(data);
+                raw
+            };
+            super::super::fragment(&raw)
+        }
+
+        fn put(format: u32, data: &[u8]) -> Result<(), String> {
+            // SAFETY: the memory is ours until the clipboard takes it, and has room for the data.
+            unsafe {
+                let m = GlobalAlloc(GMEM_MOVEABLE, data.len());
+                let p = GlobalLock(m);
+                if m.is_null() || p.is_null() {
+                    return Err(failed("no memory"));
+                }
+                p.cast::<u8>().copy_from_nonoverlapping(data.as_ptr(), data.len());
+                GlobalUnlock(m);
+                if SetClipboardData(format, m).is_null() {
+                    let e = failed("setting the clipboard");
+                    GlobalFree(m);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }
+
+        /// Puts files there, for the Explorer to paste.
+        pub fn write_files(_: &mut arboard::Clipboard, paths: &[PathBuf]) -> Result<(), String> {
+            // DROPFILES: where the names start, a point that is not used, and that they are wide.
+            let mut data: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+            let names = paths.iter().flat_map(|p| p.as_os_str().encode_wide().chain([0]));
+            data.extend(names.chain([0]).flat_map(u16::to_le_bytes));
+            let effect = format("Preferred DropEffect");
+            let _open = Open::new()?;
+            // SAFETY: the clipboard is open.
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(failed("emptying the clipboard"));
+            }
+            put(CF_HDROP, &data)?;
+            // To be copied, not moved.
+            put(effect, &1u32.to_le_bytes())
+        }
     }
 
     /// Windows counts the changes: ours are the ones up to the number after setting it.
@@ -426,6 +579,21 @@ pub mod local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_from_windows() {
+        let page = "<html><body><!--StartFragment--><b>ñ</b><!--EndFragment--></body></html>";
+        // As .NET writes it, with spaces after the numbers, and rubbish after the end.
+        let head = |a: usize, b: usize| format!("Version:0.9      \r\nStartHTML:0      \r\nStartFragment:{a:09}      \r\nEndFragment:{b:09}      \r\n");
+        let n = head(0, 0).len();
+        let (a, b) = (page.find("<b>").unwrap() + n, page.find("<!--End").unwrap() + n);
+        let mut raw = (head(a, b) + page).into_bytes();
+        raw.extend([0, 0xff, 0xfe]);
+        assert_eq!(fragment(&raw).as_deref(), Some("<b>ñ</b>"));
+        assert_eq!(fragment(b"StartFragment:5 EndFragment:2"), None);
+        assert_eq!(fragment(b"StartFragment:1 EndFragment:999"), None);
+        assert_eq!(fragment(b"<b>no header</b>"), None);
+    }
 
     fn send(c: &Content, id: u32) -> Vec<ClipPart> {
         c.clone().into_parts(id).unwrap().collect()

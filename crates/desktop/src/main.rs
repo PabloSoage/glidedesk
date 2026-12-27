@@ -1149,6 +1149,15 @@ impl ApplicationHandler<Event> for App {
                 if let PhysicalKey::Code(code) = event.physical_key
                     && let Some((sc, ext)) = keymap::scancode(code)
                 {
+                    // This computer keeps Ctrl+Alt+Del for itself: Ctrl+Alt+End is the
+                    // session's, as in Windows' own client.
+                    const DELETE: (u8, bool) = (0x53, true);
+                    let end = event.physical_key == KeyCode::End;
+                    let (sc, ext) = match pressed {
+                        true if end && held(0x1d) && held(0x38) => DELETE,
+                        false if end && !self.pressed.contains(&(sc, ext)) => DELETE,
+                        _ => (sc, ext),
+                    };
                     if pressed {
                         self.pressed.insert((sc, ext));
                     } else {
