@@ -11,6 +11,7 @@ use clap::Parser;
 use glidedesk_client::gfx::{VideoCodec, VideoSink};
 use glidedesk_client::session::{ConnectOptions, Input, run};
 use glidedesk_client::trust::Trust;
+use glidedesk_tunnel::folder::{Folders, Spec};
 use glidedesk_tunnel::forward::{Forward, Forwards};
 
 #[derive(Parser)]
@@ -66,6 +67,13 @@ struct Args {
     /// that is not mounted; `disk-ro:` lets nobody write.
     #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
     usb: Vec<String>,
+    /// Share a folder with the server, where it is mounted for as long as the session lasts (in
+    /// ~/glidedesk, or on a drive letter): PATH, or `here-ro:PATH` to let nobody write.
+    /// `server:PATH` and `server-ro:PATH` mount one of the server's in this computer.
+    /// Repeatable. Native protocol, servers from version 8; mounting takes FUSE on Linux and
+    /// WinFsp on Windows.
+    #[arg(long, value_name = "FOLDER", value_parser = Spec::parse)]
+    folder: Vec<Spec>,
     /// With --native: send this file to the server's downloads folder. Repeatable.
     #[arg(long, value_name = "FILE")]
     send: Vec<std::path::PathBuf>,
@@ -208,6 +216,7 @@ async fn main() -> Result<()> {
             monitors,
             forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
             usb: glidedesk_tunnel::usb::Shares::of(a.usb),
+            folders: Folders::of(a.folder),
             downloads: a.downloads,
         };
         tokio::spawn(async move {
@@ -297,7 +306,7 @@ async fn main() -> Result<()> {
     for (id, m) in &s.others {
         println!("monitor {id}: frames {}, resets {:?}", m.frames, m.resets);
     }
-    glidedesk_tunnel::usb::wait_until_back();
+    glidedesk_tunnel::away::wait_until_back();
     match ended {
         Ok(session) => session?,
         // Still closing.

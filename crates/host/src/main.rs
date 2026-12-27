@@ -227,6 +227,10 @@ enum Command {
         /// daemon's --usb), on Windows usbip-win2.
         #[arg(long)]
         usb: bool,
+        /// Do not let native clients mount their folders in this machine, nor folders of its
+        /// user in theirs (`glidedesk --folder`).
+        #[arg(long)]
+        no_folders: bool,
         /// Also serve Moonlight clients (GameStream: 47989/tcp, 47984/tcp, RTSP 48010/tcp,
         /// video 47998/udp, control and input 47999/udp, sound 48000/udp).
         #[arg(long)]
@@ -435,6 +439,7 @@ async fn main() -> Result<()> {
             no_port_forward,
             forward_public,
             usb,
+            no_folders,
             auth,
             tls_cert,
             tls_key,
@@ -537,6 +542,7 @@ async fn main() -> Result<()> {
                     allow: !no_port_forward,
                     public_listeners: forward_public,
                     usb,
+                    folders: (!no_folders).then_some(userfiles::PLACE),
                 },
                 #[cfg(target_os = "windows")]
                 virtual_display,

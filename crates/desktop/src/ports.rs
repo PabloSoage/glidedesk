@@ -1,12 +1,13 @@
-//! Forwarded ports and shared USB devices in the interface: a tab of the connection window, and a window of its own
-//! during the session (Ports and USB devices… in the window menu on Windows, Ctrl+Alt+P
-//! everywhere), where they can be added and removed at any time.
+//! Forwarded ports, shared devices and folders in the interface: tabs of the connection window,
+//! and a window of their own during the session (Ports, devices and folders… in the window menu
+//! on Windows, Ctrl+Alt+P everywhere), where they can be added and removed at any time.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use egui::{Color32, RichText};
+use glidedesk_tunnel::folder::{Folders, Spec};
 use glidedesk_tunnel::forward::{Direction, Forward, Forwards, State};
 use glidedesk_tunnel::usb::{self, Local, Shares};
 use winit::window::Window;
@@ -262,6 +263,94 @@ impl Usb {
     }
 }
 
+/// The shared folders, and the next one being typed.
+pub struct FolderList {
+    pub folders: Folders,
+    path: String,
+    from_server: bool,
+    read_only: bool,
+    error: Option<String>,
+}
+
+impl FolderList {
+    pub fn new(folders: Folders) -> Self {
+        Self {
+            folders,
+            path: String::new(),
+            from_server: false,
+            read_only: false,
+            error: None,
+        }
+    }
+
+    fn typed(&self) -> Result<Spec, String> {
+        // What Windows' "Copy as path" gives.
+        let path = self.path.trim().trim_matches('"');
+        if path.is_empty() {
+            return Err("Enter the folder's path".into());
+        }
+        Ok(Spec {
+            from_server: self.from_server,
+            read_only: self.read_only,
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let hint = |t: &str| RichText::new(t).size(11.0).color(Color32::from_gray(160));
+        ui.label(RichText::new("Shared folders").strong());
+        ui.label(hint(
+            "Mounted in the other computer while the session lasts, for any program: on a drive \
+             letter on Windows (it needs WinFsp), in the folder glidedesk of the user's home on \
+             Linux. A whole disk is shared by its root.",
+        ));
+        ui.add_space(4.0);
+        ui.radio_value(&mut self.from_server, false, "A folder of this computer, in the server");
+        ui.radio_value(&mut self.from_server, true, "A folder of the server, in this computer");
+        ui.horizontal(|ui| {
+            let example = match (self.from_server, cfg!(windows)) {
+                (false, true) => r"C:\Users\ana\Documents",
+                (false, false) => "/home/ana/Documents",
+                (true, _) => "~ (the user's home), or a path",
+            };
+            ui.add_sized(
+                [260.0, 20.0],
+                egui::TextEdit::singleline(&mut self.path).hint_text(example),
+            );
+            ui.checkbox(&mut self.read_only, "read-only");
+            if ui.button("Share").clicked() {
+                self.error = match self.typed() {
+                    Ok(f) => {
+                        self.folders.add(f);
+                        self.path.clear();
+                        None
+                    }
+                    Err(e) => Some(e),
+                };
+            }
+        });
+        if let Some(e) = &self.error {
+            ui.colored_label(Color32::RED, e);
+        }
+        for f in self.folders.list() {
+            ui.horizontal(|ui| {
+                if ui.button("Remove").clicked() {
+                    self.folders.remove(&f.spec);
+                }
+                let whose = if f.spec.from_server { "the server's" } else { "here" };
+                let ro = if f.spec.read_only { ", read-only" } else { "" };
+                ui.label(format!("{} ({whose}{ro})", f.spec.path));
+                match (&f.state, &f.at) {
+                    (State::Active, Some(at)) => {
+                        ui.colored_label(Color32::from_rgb(50, 180, 50), format!("in {at}"));
+                    }
+                    _ => state(ui, &f.state),
+                }
+            });
+        }
+    }
+}
+
 fn state(ui: &mut egui::Ui, state: &State) {
     match state {
         State::Waiting => ui.label(
@@ -281,6 +370,7 @@ pub struct PortsWindow {
     gui: Gui,
     ports: Ports,
     usb: Usb,
+    folders: FolderList,
 }
 
 impl PortsWindow {
@@ -290,6 +380,7 @@ impl PortsWindow {
         gpu: Option<u32>,
         forwards: Forwards,
         shares: Shares,
+        folders: Folders,
     ) -> Result<Self> {
         let renderer = Renderer::new(instance, Arc::clone(&window), gpu)?;
         let gui = Gui::new(&window, renderer.device(), renderer.format());
@@ -299,6 +390,7 @@ impl PortsWindow {
             gui,
             ports: Ports::new(forwards),
             usb: Usb::new(shares),
+            folders: FolderList::new(folders),
         })
     }
 
@@ -309,6 +401,7 @@ impl PortsWindow {
             WindowEvent::RedrawRequested => {
                 let (gui, window) = (&mut self.gui, &self.window);
                 let (ports, usb) = (&mut self.ports, &mut self.usb);
+                let folders = &mut self.folders;
                 self.renderer.render_frame(|dev, q, view| {
                     gui.draw(window, dev, q, view, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -316,6 +409,9 @@ impl PortsWindow {
                             ui.add_space(8.0);
                             ui.separator();
                             usb.ui(ui);
+                            ui.add_space(8.0);
+                            ui.separator();
+                            folders.ui(ui);
                         });
                     });
                 });

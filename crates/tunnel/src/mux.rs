@@ -20,21 +20,22 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, ReadHalf, WriteHalf,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio_util::sync::{PollSemaphore, PollSender};
 
 /// Bytes a side may send on a stream before the other has read them.
 pub const WINDOW: usize = 1 << 20;
+/// The same for folders, which are read and written as fast as the network goes, however far
+/// the other side is.
+const FOLDER_WINDOW: usize = 8 << 20;
 /// Largest DATA payload: small, so that streams take turns.
 const CHUNK: usize = 16 << 10;
-/// Buffer between a stream and what it carries, each way.
+/// Buffer between a stream and the connection it carries, each way.
 const CARRY: usize = 64 << 10;
 /// Largest payload of any frame.
 const MAX_PAYLOAD: usize = 64 << 10;
@@ -64,6 +65,15 @@ pub enum Target {
     /// A USB device of the client, for the server's system: from here on the stream is a
     /// USB/IP connection after its import request.
     Usb(UsbDevice),
+    /// (Protocol version 8.) A folder of the client, for the server to mount: the server
+    /// asks for what it needs of it ([`crate::folder::wire`]).
+    Folder {
+        name: String,
+        read_only: bool,
+        case_sensitive: bool,
+    },
+    /// (Protocol version 8.) A folder of the server, for the client to mount.
+    OpenFolder { path: String, read_only: bool },
 }
 
 /// A USB device as USB/IP describes it when it is attached.
@@ -87,6 +97,16 @@ pub struct UsbDevice {
     pub interfaces: Vec<(u8, u8, u8)>,
 }
 
+impl Target {
+    /// Both sides know it from what the stream is for.
+    fn window(&self) -> usize {
+        match self {
+            Self::Folder { .. } | Self::OpenFolder { .. } => FOLDER_WINDOW,
+            _ => WINDOW,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Client,
@@ -106,12 +126,13 @@ enum Piece {
 }
 
 struct Slot {
-    /// Unbounded, but never more than [`WINDOW`] bytes: the credit sees to it.
+    /// Unbounded, but never more than `window` bytes: the credit sees to it.
     pieces: mpsc::UnboundedSender<Piece>,
     /// Bytes the other side may still send.
     allowance: Arc<AtomicU32>,
     /// Bytes this side may still send.
     credit: Arc<Semaphore>,
+    window: usize,
     /// Waiting for the answer to our OPEN.
     answer: Option<oneshot::Sender<Result<(), String>>>,
 }
@@ -211,7 +232,7 @@ impl Mux {
         let place = place.map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         let (id, pieces, allowance, credit) = {
             let _in_order = self.inner.opening.lock().unwrap();
-            let new = self.inner.register(None, Some(answer))?;
+            let new = self.inner.register(None, target.window(), Some(answer))?;
             place.send(Frame {
                 kind: OPEN,
                 stream: new.0,
@@ -286,6 +307,7 @@ impl Inner {
     fn register(
         &self,
         id: Option<u32>,
+        window: usize,
         answer: Option<oneshot::Sender<Result<(), String>>>,
     ) -> io::Result<Registered> {
         let mut slots = self.slots.lock().unwrap();
@@ -306,14 +328,15 @@ impl Inner {
             }
         };
         let (pieces, pieces_rx) = mpsc::unbounded_channel();
-        let allowance = Arc::new(AtomicU32::new(WINDOW as u32));
-        let credit = Arc::new(Semaphore::new(WINDOW));
+        let allowance = Arc::new(AtomicU32::new(window as u32));
+        let credit = Arc::new(Semaphore::new(window));
         slots.open.insert(
             id,
             Slot {
                 pieces,
                 allowance: Arc::clone(&allowance),
                 credit: Arc::clone(&credit),
+                window,
                 answer,
             },
         );
@@ -420,9 +443,25 @@ impl Drop for Incoming {
 
 /// An open stream. Shutting it down ends this direction only; dropping it ends both once
 /// what was written has gone.
+///
+/// It reads from and writes to the connection's queues itself: every task in between would
+/// be a wake-up more for each piece.
 pub struct Stream {
     id: u32,
-    pipe: DuplexStream,
+    mux: Arc<Inner>,
+    /// What the other side sent, giving credit as it is taken.
+    pieces: mpsc::UnboundedReceiver<Piece>,
+    piece: Vec<u8>,
+    /// Bytes of `piece` that were read.
+    read: usize,
+    /// Read since credit was last given.
+    taken: u32,
+    allowance: Arc<AtomicU32>,
+    credit: PollSemaphore,
+    /// Bytes that may go already, of the credit.
+    granted: usize,
+    frames: PollSender<Frame>,
+    ended: bool,
 }
 
 impl Stream {
@@ -433,88 +472,42 @@ impl Stream {
         allowance: Arc<AtomicU32>,
         credit: Arc<Semaphore>,
     ) -> Self {
-        let (pipe, inside) = tokio::io::duplex(CARRY);
-        let (rd, wr) = tokio::io::split(inside);
-        tokio::spawn(async move {
-            let _forget = Forget(Some((Arc::clone(&mux), id)));
-            let out = outgoing(&mux, id, rd, &credit);
-            let mut back: JoinHandle<bool> =
-                tokio::spawn(incoming(Arc::clone(&mux), id, pieces, wr, allowance));
-            tokio::pin!(out);
-            // Both directions run to their end; a reset or a reader that left ends both.
-            tokio::select! {
-                ok = &mut out => if ok { let _ = (&mut back).await; } else { back.abort(); },
-                ok = &mut back => if ok.unwrap_or(false) { out.await; },
-            }
-            back.abort();
-        });
-        Self { id, pipe }
+        Self {
+            id,
+            pieces,
+            piece: Vec::new(),
+            read: 0,
+            taken: 0,
+            allowance,
+            credit: PollSemaphore::new(credit),
+            granted: 0,
+            frames: PollSender::new(mux.frames.clone()),
+            ended: false,
+            mux,
+        }
     }
 
     pub fn id(&self) -> u32 {
         self.id
     }
-}
 
-/// What this side writes, as DATA within the credit. True: it ended in order.
-async fn outgoing(
-    mux: &Inner,
-    id: u32,
-    mut rd: ReadHalf<DuplexStream>,
-    credit: &Semaphore,
-) -> bool {
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = match rd.read(&mut buf).await {
-            Ok(0) => return mux.send(END, id, Vec::new()).await.is_ok(),
-            Ok(n) => n,
-            Err(_) => return false,
+    fn poll_send(&mut self, cx: &mut Context<'_>, kind: u8, payload: &[u8]) -> Poll<io::Result<()>> {
+        let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe);
+        ready!(self.frames.poll_reserve(cx)).map_err(gone)?;
+        let frame = Frame {
+            kind,
+            stream: self.id,
+            payload: payload.to_vec(),
         };
-        let Ok(permit) = credit.acquire_many(n as u32).await else {
-            return false;
-        };
-        permit.forget();
-        if mux.send(DATA, id, buf[..n].to_vec()).await.is_err() {
-            return false;
-        }
+        Poll::Ready(self.frames.send_item(frame).map_err(gone))
     }
 }
 
-/// What the other side sent, to this side's reader, giving credit as it is taken.
-async fn incoming(
-    mux: Arc<Inner>,
-    id: u32,
-    mut pieces: mpsc::UnboundedReceiver<Piece>,
-    mut wr: WriteHalf<DuplexStream>,
-    allowance: Arc<AtomicU32>,
-) -> bool {
-    let mut taken = 0u32;
-    loop {
-        match pieces.recv().await {
-            Some(Piece::Data(d)) => {
-                if wr.write_all(&d).await.is_err() {
-                    return false;
-                }
-                taken += d.len() as u32;
-                if taken as usize >= WINDOW / 4 {
-                    // Allowed here before the other side is told.
-                    allowance.fetch_add(taken, Ordering::SeqCst);
-                    if mux
-                        .send(CREDIT, id, taken.to_le_bytes().to_vec())
-                        .await
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    taken = 0;
-                }
-            }
-            Some(Piece::End) => {
-                let _ = wr.shutdown().await;
-                return true;
-            }
-            None => return false,
-        }
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // A place in the queue that is not going to be used.
+        self.frames.abort_send();
+        self.mux.reset(self.id);
     }
 }
 
@@ -524,7 +517,28 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.pipe).poll_read(cx, buf)
+        let this = &mut *self;
+        while this.read == this.piece.len() {
+            match ready!(this.pieces.poll_recv(cx)) {
+                Some(Piece::Data(d)) => (this.piece, this.read) = (d, 0),
+                Some(Piece::End) => {
+                    this.pieces.close();
+                    return Poll::Ready(Ok(()));
+                }
+                None => return Poll::Ready(Ok(())),
+            }
+        }
+        let n = buf.remaining().min(this.piece.len() - this.read);
+        buf.put_slice(&this.piece[this.read..this.read + n]);
+        this.read += n;
+        this.taken += n as u32;
+        if this.taken as usize >= WINDOW / 4 {
+            // Allowed here before the other side is told.
+            this.allowance.fetch_add(this.taken, Ordering::SeqCst);
+            this.mux.send_later(CREDIT, this.id, this.taken.to_le_bytes().to_vec());
+            this.taken = 0;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -534,15 +548,38 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.pipe).poll_write(cx, buf)
+        let this = &mut *self;
+        if this.ended {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // The credit first: a place in the queue is not to be held while waiting for it.
+        if this.granted == 0 {
+            let n = buf.len().min(CHUNK);
+            match ready!(this.credit.poll_acquire_many(cx, n as u32)) {
+                Some(p) => p.forget(),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+            this.granted = n;
+        }
+        let n = buf.len().min(this.granted);
+        ready!(this.poll_send(cx, DATA, &buf[..n]))?;
+        this.granted -= n;
+        Poll::Ready(Ok(n))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.pipe).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.pipe).poll_shutdown(cx)
+        if !self.ended {
+            ready!(self.poll_send(cx, END, &[]))?;
+            self.ended = true;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -614,7 +651,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
                     mux.send_later(REFUSE, stream, b"not supported here".to_vec());
                     continue;
                 };
-                match mux.register(Some(stream), None) {
+                match mux.register(Some(stream), target.window(), None) {
                     Ok((id, pieces, allowance, credit)) => {
                         let new = Incoming {
                             target,
@@ -669,7 +706,7 @@ async fn read_frames<R: AsyncRead + Unpin>(
                     .map_err(|_| broken("bad credit"))? as usize;
                 let slots = mux.slots.lock().unwrap();
                 if let Some(slot) = slots.open.get(&stream) {
-                    if n + slot.credit.available_permits() > WINDOW {
+                    if n + slot.credit.available_permits() > slot.window {
                         return Err(broken("more credit than the window"));
                     }
                     slot.credit.add_permits(n);

@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
 use glidedesk_proto::files::Purpose;
 use glidedesk_proto::limit::LOGIN_TIME;
+use glidedesk_tunnel::folder::Folders;
 use glidedesk_tunnel::forward::Forwards;
 use glidedesk_tunnel::mux::{Mux, Side};
 use glidedesk_tunnel::usb::Shares;
@@ -71,6 +72,8 @@ pub struct NativeOptions {
     pub forwards: Forwards,
     /// USB devices of this side to plug into the server; more can be added at any time.
     pub usb: Shares,
+    /// Folders of either side to mount in the other; the same.
+    pub folders: Folders,
     /// Where the files that the server sends go (`None`: it cannot send any).
     pub downloads: Option<std::path::PathBuf>,
 }
@@ -402,12 +405,18 @@ async fn tunnel(
     version: u32,
     forwards: Forwards,
     usb: Shares,
+    folders: Folders,
 ) {
+    let too_old = "this server is too old to share folders (it needs glidedesk 0.8)";
     let mut wait = Duration::from_secs(1);
     loop {
         tokio::select! {
             () = forwards.wanted() => {}
             () = usb.wanted() => {}
+            () = folders.wanted() => if version < 8 {
+                folders.fail_all(too_old);
+                continue;
+            }
         }
         if version < 7 {
             let reason = "this server is too old for it (it needs glidedesk 0.7)";
@@ -432,10 +441,20 @@ async fn tunnel(
                         usb.fail_all("this server does not take USB devices (its --usb allows them)");
                     }
                 };
+                let folders = async {
+                    if version >= 8 {
+                        folders.run(mux.clone()).await;
+                    }
+                    loop {
+                        folders.wanted().await;
+                        folders.fail_all(too_old);
+                    }
+                };
                 tokio::select! {
                     // Ends with the connection; refuses each port if the server does.
                     () = forwards.run(mux.clone(), incoming) => {}
                     () = usb => {}
+                    () = folders => {}
                 }
                 mux.close();
                 info!("Tunnel closed");
@@ -444,6 +463,7 @@ async fn tunnel(
                 warn!(reason = refused, "The server refused the tunnel");
                 forwards.fail_all(&refused);
                 usb.fail_all(&refused);
+                folders.fail_all(&refused);
                 continue;
             }
             Err(e) => warn!(error = format!("{e:#}"), "No tunnel"),
@@ -549,6 +569,7 @@ async fn session(
         version,
         opts.forwards.clone(),
         opts.usb.clone(),
+        opts.folders.clone(),
     )));
     sink.lock()
         .unwrap()

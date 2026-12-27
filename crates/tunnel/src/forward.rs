@@ -160,6 +160,8 @@ pub struct Policy {
     /// Take the client's USB devices. Off unless the owner asks for it: a device reaches
     /// the kernel's drivers, and everyone who uses the machine.
     pub usb: bool,
+    /// Mount the client's folders and share the server's, as this user.
+    pub folders: Option<crate::folder::Place>,
 }
 
 impl Default for Policy {
@@ -168,6 +170,7 @@ impl Default for Policy {
             allow: true,
             public_listeners: false,
             usb: false,
+            folders: Some(crate::folder::Place::default()),
         }
     }
 }
@@ -245,6 +248,22 @@ pub async fn serve(
             Target::Usb(device) => {
                 tasks.spawn(crate::usb::plug(device, inc));
             }
+            Target::Folder {
+                name,
+                read_only,
+                case_sensitive,
+            } => match policy.folders {
+                Some(place) => {
+                    tasks.spawn(crate::folder::take(name, read_only, case_sensitive, inc, place));
+                }
+                None => inc.refuse("this server does not share folders"),
+            },
+            Target::OpenFolder { path, read_only } => match policy.folders {
+                Some(place) => {
+                    tasks.spawn(crate::folder::give(path, read_only, inc, place));
+                }
+                None => inc.refuse("this server does not share folders"),
+            },
             Target::Accepted { .. } => inc.refuse("not a server's request"),
         }
     }
@@ -686,6 +705,7 @@ mod tests {
             allow: false,
             public_listeners: true,
             usb: false,
+            folders: None,
         });
         forwards.add(Forward::parse(Direction::Remote, "45124:localhost:1").unwrap());
         assert!(matches!(settled(&forwards).await, State::Failed(e) if e.contains("not forward")));

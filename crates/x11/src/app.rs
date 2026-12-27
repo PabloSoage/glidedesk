@@ -8,6 +8,7 @@ use clap::Parser;
 use glidedesk_client::gfx::{SharedSink, VideoCodec, VideoSink};
 use glidedesk_client::session::Input;
 use glidedesk_client::trust::Trust;
+use glidedesk_tunnel::folder::{Folders, Spec};
 use glidedesk_tunnel::forward::{Forward, Forwards};
 use openh264::formats::YUVSource;
 use rayon::prelude::*;
@@ -65,6 +66,13 @@ struct Args {
     /// that is not mounted; `disk-ro:` lets nobody write.
     #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
     usb: Vec<String>,
+    /// Share a folder with the server, where it is mounted for as long as the session lasts (in
+    /// ~/glidedesk, or on a drive letter): PATH, or `here-ro:PATH` to let nobody write.
+    /// `server:PATH` and `server-ro:PATH` mount one of the server's in this computer.
+    /// Repeatable. Native protocol, servers from version 8; mounting takes FUSE on Linux and
+    /// WinFsp on Windows.
+    #[arg(long, value_name = "FOLDER", value_parser = Spec::parse)]
+    folder: Vec<Spec>,
 }
 
 /// The fingerprint given, the one saved, or the user's answer on the terminal.
@@ -244,7 +252,7 @@ const ICON: &[u8] = include_bytes!("../../../assets/logo/glidedesk-64.rgba");
 
 pub fn main() -> Result<()> {
     let r = run();
-    glidedesk_tunnel::usb::wait_until_back();
+    glidedesk_tunnel::away::wait_until_back();
     r
 }
 
@@ -438,6 +446,7 @@ fn run() -> Result<()> {
                     monitors: Vec::new(),
                     forwards: Forwards::of(a.local.into_iter().chain(a.remote)),
                     usb: glidedesk_tunnel::usb::Shares::of(a.usb),
+                    folders: Folders::of(a.folder),
                     downloads: glidedesk_proto::files::downloads(),
                 };
                 glidedesk_client::native::run(opts, sink, rx)

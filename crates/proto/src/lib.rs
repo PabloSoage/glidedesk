@@ -33,11 +33,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// - 7: a second connection for forwarded ports and devices ([`ClientMsg::Attach`]);
 ///   formatted text and pictures on the clipboard ([`clip`]: `Clip` both ways); files sent
 ///   on purpose ([`files`]: `Send`, `Received` both ways).
+/// - 8: folders shared through the tunnel, both ways.
 ///
 /// A client learns the server's version from the login itself: a server refuses versions it
 /// does not know, and the client then retries with the newest one the refusal names (so the
 /// version of an accepted `Hello` is one both speak).
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// Oldest client version a server accepts (it then uses only what that version knows).
 pub const MIN_VERSION: u32 = 1;
 /// Default TCP and UDP port.

@@ -74,7 +74,13 @@ jobs:
           $env:GLIDEDESK_TEST_DISK = "OFFLINE $n"
           cargo test --locked -p glidedesk-tunnel windows_disk -- --ignored
 
-  # Parts of the computer as USB devices, against the drivers of a real kernel.
+      # Folders both ways, on drives of WinFsp.
+      - name: Shared folders
+        run: |
+          choco install winfsp -y --no-progress
+          cargo build --locked --release -p glidedesk-tunnel --example folder
+          python scripts/test/folder.py target/release/examples/folder.exe
+  # Parts of the computer as USB devices and shared folders, against the drivers of a real kernel.
   devices:
     runs-on: ubuntu-latest
     steps:
@@ -85,10 +91,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)"
-      - run: cargo build --locked --release -p glidedesk-tunnel --example fake_usb
-      - run: sudo python3 scripts/test/board.py target/release/examples/fake_usb
-
+      - run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          qemu-system-x86 busybox-static cpio zstd kmod fuse3
+      - run: cargo build --locked --release -p glidedesk-tunnel --example fake_usb --example folder
+      # The runner's kernel lacks most of the drivers.
+      - run: sudo scripts/test/vm.sh python3 scripts/test/board.py target/release/examples/fake_usb
+      - run: sudo scripts/test/vm.sh python3 scripts/test/folder.py target/release/examples/folder
   # The Kotlin side: the Rust core is not built for it.
   android:
     runs-on: ubuntu-latest
@@ -132,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [control, udp, tunnel, usb, clipboard]
+        target: [control, udp, tunnel, usb, folder, clipboard]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

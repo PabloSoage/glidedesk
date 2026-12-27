@@ -297,17 +297,6 @@ mod sysfs {
     }
 }
 
-/// Devices of this computer that are away, taken from its drivers.
-static AWAY: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
-
-/// To be called before the program ends, once the session is over: the devices go back to
-/// this computer's drivers, which takes a moment.
-pub fn wait_until_back() {
-    let away = AWAY.0.lock().unwrap();
-    let _ = AWAY
-        .1
-        .wait_timeout_while(away, Duration::from_secs(3), |n| *n > 0);
-}
 
 /// A device that this program runs itself.
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
@@ -327,16 +316,8 @@ async fn run_own(
     mux: &Mux,
     opened: impl FnOnce(&str),
 ) -> io::Result<()> {
-    /// Counts as away until dropped, which is after the device is.
-    struct Away;
-    impl Drop for Away {
-        fn drop(&mut self) {
-            *AWAY.0.lock().unwrap() -= 1;
-            AWAY.1.notify_all();
-        }
-    }
-    *AWAY.0.lock().unwrap() += 1;
-    let away = Away;
+    let away = crate::away::Guard::new();
+
     let device = tokio::task::spawn_blocking(open).await??;
     let info = match &device {
         #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -19,6 +19,27 @@ pub fn as_user<R>(f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
     f()
 }
 
+/// Where shared folders are mounted, and as whom they are used.
+pub const PLACE: glidedesk_tunnel::folder::Place = glidedesk_tunnel::folder::Place {
+    as_user: |f| {
+        // Not run: whoever asked sees that nothing was done.
+        let _ = as_user(|| {
+            f();
+            Ok(())
+        });
+    },
+    home: || {
+        #[cfg(windows)]
+        return folder(&windows::Win32::UI::Shell::FOLDERID_Profile);
+        #[cfg(not(windows))]
+        return std::env::home_dir().ok_or_else(|| io::Error::other("no home folder"));
+    },
+    #[cfg(windows)]
+    user: sid,
+    #[cfg(not(windows))]
+    user: || Ok(String::new()),
+};
+
 /// For what is copied until it is pasted.
 pub fn cache() -> io::Result<PathBuf> {
     #[cfg(windows)]

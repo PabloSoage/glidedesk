@@ -1,7 +1,7 @@
 # Fuzzing of everything that reads bytes from the other side. Apart from the workspace, as
 # cargo-fuzz wants it:
 #
-#   cargo +nightly fuzz run control     (and udp, tunnel, usb, clipboard)
+#   cargo +nightly fuzz run control     (and udp, tunnel, usb, folder, clipboard)
 [package]
 name = "glidedesk-fuzz"
 version = "0.0.0"
@@ -40,6 +40,12 @@ doc = false
 [[bin]]
 name = "usb"
 path = "fuzz_targets/usb.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "folder"
+path = "fuzz_targets/folder.rs"
 test = false
 doc = false
 

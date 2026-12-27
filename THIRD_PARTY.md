@@ -6,6 +6,10 @@
 | [OpenVR SDK](https://github.com/ValveSoftware/openvr) 2.18.4 headers | `third_party/openvr/` | BSD-3-Clause (`LICENSE` beside them) |
 | [IronRDP](https://github.com/Devolutions/IronRDP) | dependency | MIT or Apache-2.0 |
 | [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | dependency | MIT |
+| [WinFsp](https://winfsp.dev) (Bill Zissimopoulos) | installed separately to mount shared folders on Windows, not shipped; its library is loaded when it is needed | GPL-3.0 with a FLOSS exception |
+| [winfsp](https://github.com/SnowflakePowered/winfsp-rs) bindings | dependency on Windows, with WinFsp's import library | GPL-3.0; bindings LGPL-3.0 |
+| [fuser](https://github.com/cberner/fuser) | dependency on Linux (mounting shared folders) | MIT |
+| [cap-std](https://github.com/bytecodealliance/cap-std) | dependency (shared folders cannot be left) | Apache-2.0 WITH LLVM-exception, Apache-2.0 or MIT |
 | [zbus](https://github.com/dbus2/zbus) | dependency | MIT |
 | [cudarc](https://github.com/coreylowman/cudarc) | dependency | MIT or Apache-2.0 |
 | [ash](https://github.com/ash-rs/ash) (Vulkan bindings) | host dependency (`vulkan-video` feature) | MIT or Apache-2.0 |

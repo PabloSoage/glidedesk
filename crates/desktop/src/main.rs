@@ -39,6 +39,7 @@ use clap::Parser;
 use glidedesk_client::gfx::{SharedSink, VideoCodec};
 use glidedesk_client::session::Input;
 use glidedesk_client::trust::{self, Trust};
+use glidedesk_tunnel::folder::{Folders, Spec};
 use glidedesk_tunnel::forward::{Direction, Forward, Forwards};
 use glidedesk_tunnel::usb::Shares;
 use tokio::sync::mpsc::UnboundedSender;
@@ -135,6 +136,13 @@ struct Args {
     /// that is not mounted; `disk-ro:` lets nobody write.
     #[arg(long, value_name = "DEVICE", value_parser = glidedesk_tunnel::usb::parse_id)]
     usb: Vec<String>,
+    /// Share a folder with the server, where it is mounted for as long as the session lasts (in
+    /// ~/glidedesk, or on a drive letter): PATH, or `here-ro:PATH` to let nobody write.
+    /// `server:PATH` and `server-ro:PATH` mount one of the server's in this computer.
+    /// Repeatable. Native protocol, servers from version 8; mounting takes FUSE on Linux and
+    /// WinFsp on Windows.
+    #[arg(long, value_name = "FOLDER", value_parser = Spec::parse)]
+    folder: Vec<Spec>,
 }
 
 /// Which monitors of this computer show the desktop (`--monitors`).
@@ -260,6 +268,10 @@ fn apply_profile(args: &mut Args, prof: profile::Profile) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("usb in the profile: {e}"))?;
         args.usb.push(id);
     }
+    for f in prof.folders {
+        let f = Spec::parse(&f).map_err(|e| anyhow::anyhow!("folders in the profile: {e}"))?;
+        args.folder.push(f);
+    }
     if let Some(m) = prof.monitors.filter(|m| !m.trim().is_empty()) {
         args.monitors = Some(
             parse_monitors(&m)
@@ -341,9 +353,11 @@ struct App {
     /// The monitors of the remote desktop as the server set them up; empty or one: the
     /// desktop is the window's.
     layout: Vec<glidedesk_proto::Monitor>,
-    /// The session's forwarded ports, and the window that shows them, if open.
+    /// The session's forwarded ports, devices and folders, and the window that shows them, if
+    /// open.
     forwards: Forwards,
     usb: Shares,
+    folders: Folders,
     ports: Option<ports::PortsWindow>,
     ports_drawn: Instant,
 }
@@ -356,7 +370,7 @@ impl App {
             return;
         }
         if self.args.rdp {
-            platform::show_error("Ports and USB devices need the glidedesk protocol, not RDP");
+            platform::show_error("Ports, devices and folders need the glidedesk protocol, not RDP");
             return;
         }
         if let Some(p) = &self.ports {
@@ -367,7 +381,7 @@ impl App {
             return;
         };
         let attrs = Window::default_attributes()
-            .with_title("glidedesk - Ports and USB devices")
+            .with_title("glidedesk - Ports, devices and folders")
             .with_window_icon(Icon::from_rgba(ICON.to_vec(), 64, 64).ok())
             .with_inner_size(LogicalSize::new(520.0, 560.0));
         let opened = el
@@ -375,15 +389,16 @@ impl App {
             .map_err(anyhow::Error::from)
             .and_then(|w| {
                 let forwards = self.forwards.clone();
-                let usb = self.usb.clone();
-                ports::PortsWindow::new(instance, Arc::new(w), self.args.gpu, forwards, usb)
+                let (usb, folders) = (self.usb.clone(), self.folders.clone());
+                let gpu = self.args.gpu;
+                ports::PortsWindow::new(instance, Arc::new(w), gpu, forwards, usb, folders)
             });
         match opened {
             Ok(p) => {
                 p.window.request_redraw();
                 self.ports = Some(p);
             }
-            Err(e) => platform::show_error(&format!("Ports and USB devices: {e:#}")),
+            Err(e) => platform::show_error(&format!("Ports, devices and folders: {e:#}")),
         }
     }
 
@@ -565,6 +580,8 @@ impl App {
         let forwards = self.forwards.clone();
         self.usb = Shares::of(a.usb.iter().cloned());
         let usb = self.usb.clone();
+        self.folders = Folders::of(a.folder.iter().cloned());
+        let folders = self.folders.clone();
         let (w, h) = (size.width.max(200) & !1, size.height.max(200) & !1);
         // The monitor's rate, so the session runs as fast as this screen shows frames.
         let refresh = self
@@ -633,6 +650,7 @@ impl App {
                     monitors,
                     forwards,
                     usb,
+                    folders,
                     downloads: platform::downloads(),
                 };
                 glidedesk_client::native::run(opts, sink, rx)
@@ -1288,13 +1306,14 @@ fn main() -> Result<()> {
         layout: Vec::new(),
         forwards: Forwards::default(),
         usb: Shares::default(),
+        folders: Folders::default(),
         ports: None,
         ports_drawn: Instant::now(),
     };
     let r = event_loop.run_app(&mut app);
     // The session ends with it.
     drop(app);
-    glidedesk_tunnel::usb::wait_until_back();
+    glidedesk_tunnel::away::wait_until_back();
     Ok(r?)
 }
 

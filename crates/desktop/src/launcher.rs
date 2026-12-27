@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use egui::{Color32, Vec2};
 use egui_wgpu::ScreenDescriptor;
+use glidedesk_tunnel::folder::{self, Folders};
 use glidedesk_tunnel::forward::{Direction, Forward, Forwards};
 use glidedesk_tunnel::usb::{self, Shares};
 use winit::window::Window;
 
-use crate::ports::{Ports, Usb};
+use crate::ports::{FolderList, Ports, Usb};
 use crate::profile::{History, KnownHosts, Profile, config_dir};
 use crate::update::{self, Status};
 use crate::{Args, CodecChoice, decode, platform};
@@ -85,6 +86,7 @@ pub struct Launcher {
     pub yuv444: bool,
     pub ports: Ports,
     pub usb: Usb,
+    pub folders: FolderList,
     pub history: History,
     pub known_hosts: KnownHosts,
     pub fingerprint: String,
@@ -128,6 +130,7 @@ impl Launcher {
             yuv444: false,
             ports: Ports::new(Forwards::default()),
             usb: Usb::new(Shares::default()),
+            folders: FolderList::new(Folders::default()),
             history,
             known_hosts,
             fingerprint: String::new(),
@@ -217,6 +220,12 @@ impl Launcher {
             .map(|d| usb::parse_id(d))
             .collect::<Result<Vec<_>, _>>()?;
         self.usb = Usb::new(Shares::of(usb));
+        let folders = p
+            .folders
+            .iter()
+            .map(|f| folder::Spec::parse(f))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.folders = FolderList::new(Folders::of(folders));
         self.gpu = match p.gpu.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("amd") => GpuOption::Amd,
             Some("intel") => GpuOption::Intel,
@@ -256,12 +265,17 @@ impl Launcher {
             yuv444: self.yuv444.then_some(true),
             forwards: self.forwards().map(|f| f.to_string()).collect(),
             usb: self.usb(),
+            folders: self.folders().map(|f| f.to_string()).collect(),
         };
         p.save_file(path).map_err(|e| format!("{e:#}"))
     }
 
     fn usb(&self) -> Vec<String> {
         self.usb.shares.list().into_iter().map(|s| s.id).collect()
+    }
+
+    fn folders(&self) -> impl Iterator<Item = folder::Spec> {
+        self.folders.folders.list().into_iter().map(|f| f.spec)
     }
 
     fn forwards(&self) -> impl Iterator<Item = Forward> {
@@ -319,6 +333,7 @@ impl Launcher {
             local,
             remote,
             usb: self.usb(),
+            folder: self.folders().collect(),
         })
     }
 }
@@ -640,6 +655,8 @@ pub fn render_ui(launcher: &mut Launcher, ui: &mut egui::Ui) -> LauncherAction {
                 ui.add_space(6.0);
                 ui.add_enabled_ui(!launcher.rdp, |ui| {
                     ui.group(|ui| launcher.usb.ui(ui));
+                    ui.add_space(6.0);
+                    ui.group(|ui| launcher.folders.ui(ui));
                 });
             }
 

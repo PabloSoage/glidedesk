@@ -22,10 +22,10 @@ A remote desktop for Linux that aims to feel like Windows RDP, or better:
   - **Any web browser** (port 3390): open `https://<server>:3390`, log in, done. WebRTC
     carries the same hardware-encoded video (HEVC where the browser decodes it, else H.264),
     Opus sound, and the input; WebRTC's congestion control sets the bitrate.
-- **Ports, USB devices, microphone, clipboard and files** go through the same encrypted session: forward
-  ports either way as `ssh -L`/`-R`, plug a USB device of the client into the server as in a
-  virtual machine, copy text, pictures and files, or drop files on the window
-  ([below](#ports-usb-devices-and-files)).
+- **Ports, folders, devices, microphone and clipboard** go through the same encrypted session:
+  forward ports either way as `ssh -L`/`-R`, mount a folder of either computer in the other, plug
+  a USB device of the client into the server as in a virtual machine, copy text, pictures and
+  files, or drop files on the window ([below](#ports-folders-devices-and-files)).
 - **Encrypted throughout**, with post-quantum key agreement in the native protocol
   ([Security](#security)).
 - **VR** (preview, Windows): play SteamVR games rendered on this PC with a Valve Index plugged
@@ -170,8 +170,9 @@ of every server and client follow below.
 | Sound | yes | yes | yes (Opus) |
 | Clipboard | text, formatted text, pictures and files | the same (desktop and Android clients) | text |
 | Microphone | no | yes (desktop client, GNOME servers) | no |
-| Forwarded ports, USB devices | no | yes (desktop client; USB on Android too) | no |
-| Local drives and printers | not yet (see below) | no | no |
+| Forwarded ports, USB devices, parts of the computer | no | yes (desktop client; USB on Android too) | no |
+| Folders and drives | not yet (see below) | yes, both ways (desktop client) | no |
+| Printers | not yet (see below) | USB ones | no |
 | Pointer | drawn by the client | drawn by the client | drawn by the browser |
 
 Use RDP or the browser when you cannot install anything; use the glidedesk client for the
@@ -238,7 +239,8 @@ Useful options of `serve` (`--help` lists them all):
 | `--yuv444` | off | HEVC 4:4:4 for native clients started with `--yuv444` (NVENC on a GPU that encodes it; others get 4:2:0) |
 | `--x11 :0` | | serve an existing X11 display instead of a GNOME session (see Termux below) |
 | `--gamestream` | off | also answer Moonlight clients (see below) |
-| `--usb` | off | let native clients plug their USB devices in ([below](#ports-usb-devices-and-files)) |
+| `--usb` | off | let native clients plug their USB devices in ([below](#ports-folders-devices-and-files)) |
+| `--no-folders` | | do not mount clients' folders, nor share the server user's |
 | `--no-port-forward`, `--forward-public` | | refuse forwarded ports; or let `-R` listen on the network too, not only on loopback |
 
 The TLS certificate is self-signed, created in `~/.config/glidedesk/` on first start.
@@ -429,21 +431,41 @@ a different certificate is refused until it is forgotten (the **Advanced** tab o
 connection window). `--fingerprint <hex>` pins one without asking. To read it on the server:
 `openssl x509 -in ~/.config/glidedesk/cert.pem -outform der | sha256sum`.
 
-### Ports, USB devices and files
+### Ports, folders, devices and files
 
-With the native protocol. Ports and devices can be given on the command line, saved in a
-`.glidedesk` file, or added and removed during the session in the **Ports and USB devices**
-window (Ctrl+Alt+P, or the window menu on Windows), which also shows what is using them.
+With the native protocol. All of these can be given on the command line, saved in a `.glidedesk`
+file, or added and removed during the session in the **Ports, devices and folders** window (Ctrl+Alt+P, or the window menu on Windows), which also shows what is using them.
 
 ```sh
 glidedesk <server> --user <user> -L 8080              # the server's port 8080, here
 glidedesk <server> --user <user> -L 5432:db.lan:5432  # a machine the server can reach
 glidedesk <server> --user <user> -R 3000              # this computer's port 3000, there
 glidedesk <server> --user <user> --usb 1-4            # a USB device: bus-port or vendor:product
+glidedesk <server> --user <user> --folder ~/Documents # this computer's folder, in the server
+glidedesk <server> --user <user> --folder server:/srv # the server's folder, in this computer
 ```
 
 They listen on loopback unless an address is given, and share one connection of their own,
 which must be post-quantum: with an older server the ports stay closed.
+
+**Folders.** A folder, or a whole disk by its root, is mounted in the other computer while the
+session lasts and works there with any program: on a drive letter on Windows, in
+`~/glidedesk/<name>` on Linux. Repeat `--folder` for more; `here-ro:PATH` and `server-ro:PATH` let
+nobody write. Reads run ahead and writes do not wait for each other, so a distant server is
+nearly as fast as its link; saving a file (`fsync`, closing it) waits until the other side has it,
+and says so if it could not. Nothing outside the folder can be reached, not even through a
+symbolic link. If the connection ends, what was being written fails, as with a disk that is
+pulled out, and the folder comes back with the next one. A change made by the other computer
+is seen within a second.
+
+| | Needs |
+|---|---|
+| Sharing one | nothing: the user's own permissions |
+| Mounting it on Linux | FUSE (package `fuse3`, in every desktop) |
+| Mounting it on Windows | [WinFsp](https://winfsp.dev) (`winget install WinFsp.WinFsp`) |
+
+For a disk that is not mounted, `--usb disk:` below gives it whole instead, with its own file
+system.
 
 **USB.** The device leaves this computer and appears on the server as if plugged in there,
 until you let go of it or disconnect: storage, printers, serial adapters, security keys, or a
@@ -475,6 +497,7 @@ a desktop elsewhere. `--usb` takes these too, and the window lists them:
 
 `disk-ro:` instead of `disk:` lets nobody write. The kernel's driver for GPIO (`dln2`) is in
 Ubuntu's and Debian's x86 kernels, but not in Raspberry Pi OS or WSL.
+
 **Clipboard.** Text, formatted text, pictures and files, both ways, between Linux, Windows and
 Android (Android: text, formatted text and files). `--no-clipboard` turns it off.
 
@@ -754,7 +777,7 @@ Moonlight versions from before 2024. What protects each part:
 |---|---|---|---|
 | Native: login, input, clipboard, files | TLS 1.3 | X25519 + ML-KEM-768 (post-quantum) | certificate pinned on first use, or `--fingerprint` |
 | Native: video, sound, microphone | ChaCha20-Poly1305 with its own key per session, sent inside that TLS; replays are dropped | the same | the same |
-| Native: forwarded ports, USB devices | a second TLS 1.3 connection, refused unless post-quantum | the same | the same |
+| Native: forwarded ports, folders, USB devices | a second TLS 1.3 connection, refused unless post-quantum | the same | the same |
 | RDP | TLS, only with NLA; never RDP's own encryption | what the client offers | what the client checks (`mstsc` asks) |
 | Browser | HTTPS and DTLS-SRTP | classical for the media: browsers offer nothing else | self-signed, or `--tls-cert` |
 | Moonlight (`--gamestream`, off by default) | HTTPS, then AES-128-GCM (sound: AES-CBC, unauthenticated, as the protocol has it) | classical | pairing PIN |

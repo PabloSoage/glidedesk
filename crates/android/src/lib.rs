@@ -303,6 +303,7 @@ mod android {
                     monitors: Vec::new(),
                     forwards,
                     usb: shares,
+                    folders: Default::default(),
                     // Kotlin moves them to the phone's downloads.
                     downloads: Some(std::env::temp_dir().join("received")),
                 };
