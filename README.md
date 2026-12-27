@@ -434,7 +434,8 @@ connection window). `--fingerprint <hex>` pins one without asking. To read it on
 ### Ports, folders, devices and files
 
 With the native protocol. All of these can be given on the command line, saved in a `.glidedesk`
-file, or added and removed during the session in the **Ports, devices and folders** window (Ctrl+Alt+P, or the window menu on Windows), which also shows what is using them.
+file, or added and removed during the session in the **Ports, devices and folders** window
+(Ctrl+Alt+P, or the window menu on Windows), which also shows what is using them.
 
 ```sh
 glidedesk <server> --user <user> -L 8080              # the server's port 8080, here
