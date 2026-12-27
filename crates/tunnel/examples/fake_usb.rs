@@ -6,7 +6,7 @@
 //! - `fake_usb iso 1-1`: reads the isochronous endpoint of the device plugged in there and
 //!   checks what comes; with `alternate`, that of the interface's other setting.
 //! - `fake_usb share gpio:0`: plugs that part of this computer into this same system, as a
-//!   USB device, until Enter or the end of its input. `fake_usb list` says which there are.
+//!   USB device, or a USB device again (`share 1-2`), as if it were a client's, until Enter or the end of its input. `fake_usb list` says which there are.
 //! - `fake_usb daemon 1000`: attaches devices for that user's hosts, as `glidedesk-host
 //!   daemon --usb` does.
 
@@ -229,9 +229,18 @@ mod linux {
     }
 
     pub async fn share(id: &str) -> io::Result<()> {
-        let id = glidedesk_tunnel::usb::parse_id(id).map_err(io::Error::other)?;
-        let device = glidedesk_tunnel::usb::board::take(&id)?;
-        let info = device.info();
+        use glidedesk_tunnel::usb::{board, list, open, parse_id};
+        let id = parse_id(id).map_err(io::Error::other)?;
+        let found = list().await?.into_iter().find(|d| d.is(&id) && !d.board());
+        let (usb, part) = match found {
+            Some(d) => (Some(open(&d)?), None),
+            None => (None, Some(board::take(&id)?)),
+        };
+        let info = match (&usb, &part) {
+            (Some(d), _) => d.info.clone(),
+            (_, Some(d)) => d.info(),
+            _ => unreachable!(),
+        };
         let system = vhci::attach(info.speed).await?;
         let (ours, theirs) = tokio::io::duplex(1 << 20);
         tokio::spawn(ip::relay(system, theirs));
@@ -241,7 +250,19 @@ mod linux {
             let _ = tokio::io::stdin().read_u8().await;
             drop(stop);
         });
-        device.serve(ours, stopped).await
+        let r = match (usb, part) {
+            (Some(d), _) => usbfs::serve(d, ours, stopped).await,
+            (_, Some(d)) => d.serve(ours, stopped).await,
+            _ => unreachable!(),
+        };
+        // Unplugged: the read of the input would keep the program waiting.
+        std::process::exit(match r {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        })
     }
 
     pub async fn iso(bus_id: &str, endpoint: u8) -> io::Result<()> {

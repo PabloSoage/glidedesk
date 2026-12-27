@@ -6,7 +6,9 @@
 #     sudo scripts/test/vm.sh COMMAND...
 #
 # The machine sees this computer's files, read-only, and runs the command in this folder; only
-# /tmp and /run are its own. It ends with the command's status. Needs apt, KVM, and
+# /tmp and /run are its own. It has some USB devices plugged in: a memory stick, a UAS disk
+# and a sound card, whose sound goes to /run/vm/sound.wav. It ends with the command's status.
+# Needs apt, KVM, and
 # qemu-system-x86 busybox-static cpio zstd kmod.
 set -euo pipefail
 cache=${VM_CACHE:-/var/cache/glidedesk-vm}
@@ -33,7 +35,7 @@ mkdir -p "$work"/ird/{bin,proc,sys,dev,host,modules} "$work/run"
 cp "$(command -v busybox)" "$work/ird/bin/busybox"; ln -s busybox "$work/ird/bin/sh"
 # Each module after those it needs.
 for m in 9p 9pnet_virtio virtio_pci vhci-hcd dln2 gpio-dln2 i2c-dev i2c-tiny-usb cdc-acm uvcvideo btusb \
-    usb-storage uas sd_mod gpio-sim loop ext4 fuse configfs sch_netem; do
+    usb-storage uas sd_mod gpio-sim loop ext4 fuse configfs sch_netem snd-usb-audio usbip-vudc usb_f_hid usbhid hid-generic evdev; do
     modprobe -d "$cache/$v/root/usr" -S "$v" --show-depends "$m" 2>/dev/null | awk '$1=="insmod"{print $2}' || true
 done | awk '!seen[$0]++' | while read -r f; do
     n=$(basename "$f" .zst)
@@ -66,12 +68,19 @@ chmod +x "$work/ird/init"
 } > "$work/run/command"
 
 log=$work/log
+truncate -s 256M "$work/stick" "$work/uas"
 timeout "$seconds" qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 4 -nographic -no-reboot -nic none \
     -kernel "$v/root/boot/vmlinuz-$v" -initrd "$work/initrd" -append "console=ttyS0 quiet loglevel=3 panic=-1" \
     -fsdev local,id=r,path=/,security_model=none,readonly=on,multidevs=remap \
     -device virtio-9p-pci,fsdev=r,mount_tag=root \
     -fsdev "local,id=w,path=$work/run,security_model=none,readonly=on" \
-    -device virtio-9p-pci,fsdev=w,mount_tag=work < /dev/null |
+    -device virtio-9p-pci,fsdev=w,mount_tag=work \
+    -device qemu-xhci,id=usb3 -device usb-ehci,id=usb2 \
+    -drive "if=none,id=stick,format=raw,file=$work/stick" -device usb-storage,bus=usb3.0,drive=stick \
+    -drive "if=none,id=uas,format=raw,file=$work/uas" -device usb-uas,bus=usb2.0,id=hba \
+    -device scsi-hd,bus=hba.0,scsi-id=0,lun=0,drive=uas \
+    -audiodev "wav,id=sound,path=$work/run/sound.wav,out.frequency=48000" \
+    -device usb-audio,bus=usb3.0,audiodev=sound < /dev/null |
     sed -u 's/\r//g; s/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1bc//g' | tee "$log" || true
 status=$(sed -n 's/^vm\.sh: status //p' "$log" | tail -1)
 [ -n "$status" ] || { echo "vm.sh: the machine did not finish" >&2; exit 124; }

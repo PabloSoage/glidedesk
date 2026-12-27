@@ -181,6 +181,9 @@ async fn list_usb() -> io::Result<Vec<Local>> {
     usbip::list().await
 }
 
+#[cfg(target_os = "linux")]
+pub use sysfs::open;
+
 /// The devices of a Linux system, in sysfs.
 #[cfg(target_os = "linux")]
 mod sysfs {
@@ -270,6 +273,7 @@ mod sysfs {
         })
     }
 
+    /// Takes a device from this system, until the result is dropped.
     pub fn open(local: &Local) -> io::Result<usbfs::Device> {
         let dir = Path::new(DEVICES).join(&local.bus_id);
         if let Some(at) = mounted(&dir) {
@@ -295,7 +299,6 @@ mod sysfs {
         usbfs::Device::take(file.into(), &local.name)
     }
 }
-
 
 /// A device that this program runs itself.
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
