@@ -25,7 +25,7 @@ pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 /// A name of the protocol as Windows can have it.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, fuzzing))]
 pub fn to_windows(name: &[u8]) -> Result<String> {
     let name = std::str::from_utf8(name).map_err(|_| Fault::BadName)?;
     // Devices, whatever comes after the dot.
@@ -49,13 +49,13 @@ pub fn to_windows(name: &[u8]) -> Result<String> {
         .collect())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, fuzzing))]
 fn moved(c: char) -> char {
     char::from_u32(0xf000 + c as u32).expect("a private character")
 }
 
 /// The other way.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, fuzzing))]
 pub fn from_windows(name: &str) -> Vec<u8> {
     let back = |c: char| match c {
         '\u{f001}'..='\u{f07f}' => char::from(c as u8),

@@ -142,6 +142,7 @@ struct Fs {
     label: String,
     /// Who may use it, as Windows keeps it.
     security: Vec<u8>,
+    read_only: bool,
 }
 
 impl Fs {
@@ -430,6 +431,10 @@ impl FileSystemContext for Fs {
     }
 
     fn set_delete(&self, context: &Context, _file_name: &U16CStr, delete_file: bool) -> Done<()> {
+        // It is done when the file is closed, which cannot fail: what can be known, now.
+        if delete_file && self.read_only {
+            return Err(Fault::ReadOnly.into());
+        }
         if !delete_file || !context.dir {
             return Ok(());
         }
@@ -640,6 +645,7 @@ pub fn mount(remote: &Remote, name: &str, w: &Welcome, user: &str) -> io::Result
         remote: remote.clone(),
         label: name.to_owned(),
         security: security(user)?,
+        read_only: w.read_only,
     };
     let mut p = VolumeParams::new();
     p.filesystem_name("glidedesk")
