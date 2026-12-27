@@ -24,7 +24,6 @@ pub mod usbip;
 
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -34,7 +33,7 @@ use crate::mux::{Incoming, Mux, Target, UsbDevice};
 
 /// How often a device that is not plugged in is looked for.
 #[cfg(not(target_os = "android"))]
-const LOOK_AGAIN: Duration = Duration::from_secs(2);
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A USB device of this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]

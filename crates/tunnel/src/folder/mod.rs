@@ -14,6 +14,8 @@ pub mod fuse;
 pub mod names;
 pub mod remote;
 pub mod serve;
+#[cfg(any(target_os = "linux", windows))]
+mod using;
 pub mod wire;
 #[cfg(windows)]
 pub mod winfsp;
@@ -23,15 +25,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::forward::State;
-use crate::mux::{Incoming, Mux, Stream, Target};
-use remote::{Pump, Remote};
+use crate::mux::{Incoming, Mux, Target};
 use serve::{AsUser, Folder};
-use wire::{Hello, Welcome};
+#[cfg(any(target_os = "linux", windows))]
+use {using::Using, wire::Welcome};
 
 /// Whose files these are, for a program that does not run as that user.
 #[derive(Clone, Copy, Debug)]
@@ -71,61 +72,6 @@ async fn open(path: String, read_only: bool, place: Place) -> io::Result<Folder>
         there(place, || Folder::new(&path, read_only))
     };
     tokio::task::spawn_blocking(open).await?
-}
-
-/// A name for the mount: the other side chose it.
-fn tidy(name: &str) -> String {
-    let ok = |c: &char| !c.is_control() && !r#"/\<>:"|?*"#.contains(*c);
-    let name: String = name.chars().filter(ok).take(64).collect();
-    match name.trim_matches(['.', ' ']) {
-        "" => "folder".into(),
-        n => n.into(),
-    }
-}
-
-/// A folder of the other side, mounted here until dropped.
-struct Using {
-    // In this order: once nobody waits for the other side, it can be unmounted.
-    pump: Option<Pump>,
-    #[cfg(target_os = "linux")]
-    mounted: fuse::Mounted,
-    #[cfg(windows)]
-    mounted: winfsp::Mounted,
-    _away: crate::away::Guard,
-}
-
-#[cfg(any(target_os = "linux", windows))]
-impl Using {
-    async fn mount(w: Welcome, place: Place) -> io::Result<Self> {
-        let mount = move || {
-            let (remote, pump) = Remote::new();
-            let name = tidy(&w.name);
-            #[cfg(target_os = "linux")]
-            let mounted = fuse::mount(&remote, &(place.home)()?.join("glidedesk"), &name, w.read_only)?;
-            #[cfg(windows)]
-            let mounted = winfsp::mount(&remote, &name, &w, &(place.user)()?)?;
-            info!(name, at = %mounted.at.display(), "Folder mounted");
-            Ok(Self {
-                pump: Some(pump),
-                mounted,
-                _away: crate::away::Guard::new(),
-            })
-        };
-        tokio::task::spawn_blocking(mount).await?
-    }
-
-    fn at(&self) -> String {
-        self.mounted.at.display().to_string()
-    }
-
-    async fn run(mut self, mut stream: Stream) -> io::Result<()> {
-        let hello = Hello {
-            follow: cfg!(windows),
-        };
-        stream.write_all(&wire::message(0, &hello, &[])).await?;
-        stream.flush().await?;
-        self.pump.take().expect("runs once").run(stream).await
-    }
 }
 
 /// For a server: mounts a folder of the client for as long as the stream lasts.
@@ -403,13 +349,5 @@ mod tests {
         for s in ["", "here:", "server: "] {
             assert!(Spec::parse(s).is_err(), "{s}");
         }
-    }
-
-    #[test]
-    fn names_of_mounts() {
-        assert_eq!(tidy("docs"), "docs");
-        assert_eq!(tidy("../../etc"), "etc");
-        assert_eq!(tidy(".."), "folder");
-        assert_eq!(tidy("a\nb\0:"), "ab");
     }
 }
