@@ -3909,7 +3909,7 @@ dependencies = [
 
 [[package]]
 name = "nvenc-sys"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bindgen 0.73.2",
 ]
