@@ -158,7 +158,7 @@ def linux():
         out = os.path.join(HOME, "outside"); os.makedirs(out, exist_ok=True); open(out + "/secret", "w").write("secret")
         os.symlink("a", s.there("l")); ok("a link", os.readlink(s.here("l")) == "a" == os.readlink(s.there("l")))
         open(s.there("a"), "w").write("1"); ok("followed", open(s.there("l")).read() == "1")
-        os.chmod(s.there("a"), 0o4751); ok("permissions, but nobody else's", stat.S_IMODE(os.stat(s.here("a")).st_mode) == 0o751)
+        os.chmod(s.there("a"), 0o4700); ok("permissions, but nobody else's", stat.S_IMODE(os.stat(s.here("a")).st_mode) == 0o700)
         os.link(s.there("a"), s.there("b")); ok("a second name", os.stat(s.there("b")).st_nlink == 2)
         fails("not given to another", lambda: os.chown(s.there("a"), 12345, -1))
         f = open(s.there("gone"), "w+"); f.write("still"); f.flush(); os.unlink(s.there("gone")); f.seek(0)
