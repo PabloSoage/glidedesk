@@ -506,7 +506,9 @@ Android (Android: text, formatted text and files). `--no-clipboard` turns it off
 session: the session gets a microphone with this computer's sound, for calls and dictation,
 while it is on. Android has a button for it. Linux servers, GNOME and X11, make it the
 default input. Windows servers need a virtual cable, [VB-Cable](https://vb-audio.com/Cable/) for
-example (Steam's streaming microphone does too): choose its output as the microphone there. Wear headphones: the desktop client has no echo cancellation.
+example (Steam's streaming microphone does too): choose its output as the microphone there, and
+keep another device as the server's default output, whose sound is what the client hears. Wear
+headphones: the desktop client has no echo cancellation.
 
 **Sending files.** Drop files or folders on the client's window, or share them from any
 Android app to glidedesk, and they land in the server user's downloads folder. The other way,
@@ -626,7 +628,8 @@ arguments, and restarts the service. The arguments are kept in
 `%ProgramData%\glidedesk\service.args`, and both the service and the host log to
 `%ProgramData%\glidedesk\host.log`; both files are readable only by administrators. When the
 console session changes (signing out, switching users) the host is restarted there, which
-drops the connection for a moment. The firewall does not ask for a service: allow the program
+drops the connection for a moment. Files are read and written as the signed-in user, and a
+short process of theirs reads the clipboard, which Windows does not show whole to SYSTEM. The firewall does not ask for a service: allow the program
 yourself, e.g. `New-NetFirewallRule -DisplayName glidedesk -Direction Inbound -Program
 "C:\Program Files\glidedesk\glidedesk-host.exe" -Action Allow`. As a service the host cannot start the apps of
 `apps.conf` (they would run as SYSTEM), and its state folder is SYSTEM's
