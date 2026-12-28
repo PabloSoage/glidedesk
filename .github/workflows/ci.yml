@@ -176,8 +176,11 @@ jobs:
       - run: >
           cargo build --locked --release -p glidedesk-host --features glidedesk-host/x11
           -p glidedesk-client --bin glidedesk-host --bin glidedesk-dump
-      - run: sudo env GD_SIZE=640x360 python3 scripts/test/network.py target/release/glidedesk-host target/release/glidedesk-dump
-        timeout-minutes: 8
+      # The runner's own Chrome, for the browser cases.
+      - run: >
+          sudo env GD_SIZE=640x360 CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver"
+          python3 scripts/test/network.py target/release/glidedesk-host target/release/glidedesk-dump
+        timeout-minutes: 12
 
   # The Kotlin side: the Rust core is not built for it.
   android:

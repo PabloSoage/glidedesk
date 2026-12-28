@@ -123,8 +123,7 @@ async function connect(user, password, app) {
   };
   pc.ontrack = (e) => {
     // As little buffering as the browser allows: this is a desktop, not a film.
-    try { e.receiver.jitterBufferTarget = 0; } catch (_) {}
-    try { e.receiver.playoutDelayHint = 0; } catch (_) {}
+    buffer(e.receiver, 0);
     if (e.track.kind === "video") video.srcObject = e.streams[0] || new MediaStream([e.track]);
     else if (video.srcObject) video.srcObject.addTrack(e.track);
     else video.srcObject = new MediaStream([e.track]);
@@ -252,13 +251,36 @@ $("full").onclick = async () => {
   try { await navigator.keyboard.lock(); } catch (_) {}
 };
 
+// Milliseconds a receiver holds back what arrives.
+function buffer(receiver, ms) {
+  try {
+    if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = ms;
+    else receiver.playoutDelayHint = ms / 1000;
+  } catch (_) {}
+}
+// While packets are missed, the picture waits the time it takes to get them again: shown at
+// once, each frame that needs it comes late and the next ones on top of it. Ten seconds without
+// misses, or nearly, and it goes back to none.
+let missed = -Infinity;
+function follow(s, before, rtt) {
+  const now = s.timestamp, asked = s.nackCount - before.nackCount;
+  if (asked > 5 * (now - before.timestamp) / 1000) missed = now;
+  const ms = now - missed < 10000 ? Math.min(200, Math.round(60 + 1.5 * rtt)) : 0;
+  for (const r of pc.getReceivers()) if (r.track.kind === "video") buffer(r, ms);
+}
+
 // Frame rate, bitrate and decoder from the browser's own statistics.
 let last;
 setInterval(async () => {
+  if (!pc) { last = undefined; missed = -Infinity; return; }
+  const stats = await pc.getStats();
   if (!pc) return;
-  for (const s of (await pc.getStats()).values()) {
+  let rtt = 0;
+  for (const s of stats.values()) if (s.type === "candidate-pair" && s.nominated) rtt = (s.currentRoundTripTime || 0) * 1000;
+  for (const s of stats.values()) {
     if (s.type !== "inbound-rtp" || s.kind !== "video") continue;
-    if (last) {
+    if (last && last.id === s.id) {
+      follow(s, last, rtt);
       const dt = (s.timestamp - last.timestamp) / 1000;
       const fps = (s.framesDecoded - last.framesDecoded) / dt;
       const mbps = (s.bytesReceived - last.bytesReceived) * 8 / dt / 1e6;

@@ -59,6 +59,14 @@ struct Peer {
     loop_wake: Instant,
 }
 
+/// What is kept to send again when the browser misses it. str0m's defaults (1024 packets, a
+/// quarter of a second at 40 Mbit/s, and dropping every resend past 15 % of the traffic) stop
+/// the picture on a link that loses and reorders: the browser asks for reordered packets too,
+/// those spend the share, and the lost ones never arrive.
+const RESEND_PACKETS: usize = 8192;
+const RESEND_AGE: Duration = Duration::from_secs(2);
+const RESEND_SHARE: Option<f32> = Some(0.5);
+
 /// What the network side hands to the async side.
 enum Note {
     /// The data channel opened (send the pointer).
@@ -149,6 +157,12 @@ impl Shared {
                             info!(?codec, "Browser video");
                             p.video = Some((m.mid, pt));
                             p.codec = codec;
+                            match p.rtc.direct_api().stream_tx_by_mid(m.mid, None) {
+                                Some(s) => {
+                                    s.set_rtx_cache(RESEND_PACKETS, RESEND_AGE, RESEND_SHARE)
+                                }
+                                None => debug!("No video stream yet: short resend cache"),
+                            }
                         } else {
                             warn!("The browser offers no codec we send");
                         }
@@ -902,7 +916,7 @@ fn offer(
         .enable_h265(front.hevc)
         // RFC 2198 RED on the sound (one level: each packet also carries the previous one),
         // where the browser offers it: a lost audio packet is recovered without waiting for
-        // a retransmission. str0m 0.24 has no FEC for video (ULPFEC, FlexFEC): video relies on
+        // a retransmission. str0m has no FEC for video (ULPFEC, FlexFEC): video relies on
         // NACK/RTX.
         .enable_opus(true, true)
         .enable_bwe(Some(Bitrate::from(INITIAL_BPS)))
@@ -910,7 +924,8 @@ fn offer(
     let desired = front
         .max_bitrate
         .map_or(DESIRED_BPS, |b| u64::from(b).min(DESIRED_BPS));
-    rtc.bwe().set_desired_bitrate(Bitrate::from(desired));
+    // The first is what padding fills when the picture is still: nothing.
+    rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::from(desired));
     // The address the browser reached us on is one it can send media to.
     let local = SocketAddr::new(local_ip, shared.local_port);
     let candidate = Candidate::host(local, "udp").context("host candidate")?;

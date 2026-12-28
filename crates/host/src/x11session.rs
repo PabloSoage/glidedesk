@@ -164,12 +164,19 @@ pub fn start(display: Option<&str>, fps: u32) -> Result<X11Session> {
                 dirty = false;
                 last = Instant::now();
                 // Clear the damage first: changes during the read show up as new damage.
-                let _ = screen.conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+                let _ = screen
+                    .conn
+                    .damage_subtract(damage, x11rb::NONE, x11rb::NONE);
                 let Some((data, recycle)) = screen.read(w, h) else {
                     warn!("GetImage failed");
                     // A display that shrank before its ConfigureNotify arrived: read its size
                     // again and retry.
-                    if let Some(g) = screen.conn.get_geometry(root).ok().and_then(|c| c.reply().ok()) {
+                    if let Some(g) = screen
+                        .conn
+                        .get_geometry(root)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                    {
                         (w, h) = (u32::from(g.width), u32::from(g.height));
                     }
                     dirty = true;
@@ -231,7 +238,10 @@ impl Screen {
             match Shared::new(&self.conn, len) {
                 Ok(m) => self.memory = Some(m),
                 Err(e) => {
-                    info!(error = format!("{e:#}"), "No shared memory with the X server");
+                    info!(
+                        error = format!("{e:#}"),
+                        "No shared memory with the X server"
+                    );
                     self.shares = false;
                 }
             }
@@ -248,7 +258,15 @@ impl Screen {
         }
         let image = self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, w as u16, h as u16, !0)
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                0,
+                0,
+                w as u16,
+                h as u16,
+                !0,
+            )
             .ok()?
             .reply()
             .ok()?;

@@ -18,11 +18,11 @@ use anyhow::{Context, Result, bail};
 use glidedesk_proto::crypto::{Direction, PacketKey, ReplayWindow};
 use glidedesk_proto::files::Purpose;
 use glidedesk_proto::limit::LOGIN_TIME;
+use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, VideoMsg, clip, fec, files, link};
 use glidedesk_tunnel::folder::Folders;
 use glidedesk_tunnel::forward::Forwards;
 use glidedesk_tunnel::mux::{Mux, Side};
 use glidedesk_tunnel::usb::Shares;
-use glidedesk_proto::{ClientMsg, Codec, InputEvent, ServerMsg, VideoMsg, clip, fec, files, link};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -378,12 +378,19 @@ async fn find_again(opts: &NativeOptions, token: [u8; 16]) -> Result<()> {
     loop {
         let tried = Instant::now();
         // A tunnel is only for the session of its token.
-        match tokio::time::timeout(RESUME_TRY, attach(&opts.host, opts.port, &opts.trust, token)).await {
+        match tokio::time::timeout(
+            RESUME_TRY,
+            attach(&opts.host, opts.port, &opts.trust, token),
+        )
+        .await
+        {
             Ok(Ok(Ok(tunnel))) => {
                 tunnel.mux.close();
                 return Ok(());
             }
-            Ok(Ok(Err(reason))) => bail!("the connection was lost, and the session with it: {reason}"),
+            Ok(Ok(Err(reason))) => {
+                bail!("the connection was lost, and the session with it: {reason}")
+            }
             Ok(Err(e)) => debug!(error = format!("{e:#}"), "Not there yet"),
             Err(_) => debug!("No answer yet"),
         }
@@ -413,7 +420,9 @@ pub async fn run(
             && version >= 7
         {
             warn!("Connection lost: connecting again");
-            sink.lock().unwrap().link_warning(Some("connection lost, connecting again"));
+            sink.lock()
+                .unwrap()
+                .link_warning(Some("connection lost, connecting again"));
             opts.trust.pinned = Some(fingerprint);
             {
                 let found = find_again(&opts, token);
@@ -463,7 +472,11 @@ pub async fn connect_tls(
     host: &str,
     port: u16,
     trust: &crate::trust::Trust,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, SocketAddr, [u8; 32])> {
+) -> Result<(
+    tokio_rustls::client::TlsStream<TcpStream>,
+    SocketAddr,
+    [u8; 32],
+)> {
     let tcp = TcpStream::connect((host, port))
         .await
         .with_context(|| format!("connecting to {host}:{port}"))?;
@@ -539,7 +552,9 @@ async fn tunnel(
                     }
                     loop {
                         usb.wanted().await;
-                        usb.fail_all("this server does not take USB devices (its --usb allows them)");
+                        usb.fail_all(
+                            "this server does not take USB devices (its --usb allows them)",
+                        );
                     }
                 };
                 let folders = async {
@@ -692,11 +707,17 @@ async fn session(
     }
     if opts.monitors.len() > 1 {
         if version >= 6 {
-            info!(monitors = opts.monitors.len(), "Asking for several monitors");
+            info!(
+                monitors = opts.monitors.len(),
+                "Asking for several monitors"
+            );
             glidedesk_proto::write_msg(&mut wr, &ClientMsg::Monitors(opts.monitors.clone()))
                 .await?;
         } else {
-            warn!(version, "This server shows one monitor (several need protocol version 6)");
+            warn!(
+                version,
+                "This server shows one monitor (several need protocol version 6)"
+            );
             sink.lock().unwrap().layout(&opts.monitors[..1]);
         }
     }
@@ -917,225 +938,227 @@ async fn session(
             tokio::time::sleep(left).await;
         }
     };
-    let talk = async { loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let (sample, frames_lost) = {
-                    let mut c = counts.lock().unwrap();
-                    (c.packets.take(), std::mem::take(&mut c.frames_lost))
-                };
-                if version >= 4
-                    && let Some(s) = sample
-                    && let Err(e) = glidedesk_proto::write_msg(
-                        &mut wr,
-                        &ClientMsg::LinkReport { received: s.received, lost: s.lost },
-                    )
-                    .await
-                {
-                    break Err(e.into());
-                }
-                if let Err(e) =
-                    glidedesk_proto::write_msg(&mut wr, &ClientMsg::Ping { t_us: now_us() }).await
-                {
-                    break Err(e.into());
-                }
-                let stats = link::LinkStats {
-                    loss: sample.map_or(0.0, |s| s.fraction()),
-                    frames_lost,
-                    rtt,
-                };
-                let quality = filter.update(stats.quality()).unwrap_or(filter.shown());
-                let warning = if quality == link::Quality::Good {
-                    None
-                } else {
-                    // The numbers of this second, under the level the filter keeps.
-                    stats.warning().or_else(|| shown.clone())
-                };
-                if warning != shown {
-                    if let Some(w) = &warning {
-                        info!(warning = w.as_str(), "Link");
-                    }
-                    sink.lock().unwrap().link_warning(warning.as_deref());
-                    shown = warning;
-                }
-            }
-            msg = srv_rx.recv() => match msg.unwrap_or_else(|| {
-                Err(glidedesk_proto::Error::Io(std::io::ErrorKind::UnexpectedEof.into()))
-            }) {
-                Ok(ServerMsg::Size { width, height }) => {
-                    info!(width, height, "Desktop size");
-                    sink.lock().unwrap().reset(u32::from(width), u32::from(height), codec);
-                }
-                Ok(ServerMsg::Layout(monitors)) => {
-                    info!(?monitors, "Monitors");
-                    sink.lock().unwrap().layout(&monitors);
-                }
-                Ok(ServerMsg::MonitorSize { monitor, width, height }) => {
-                    info!(monitor, width, height, "Monitor size");
-                    sink.lock()
-                        .unwrap()
-                        .reset_monitor(monitor, u32::from(width), u32::from(height), codec);
-                }
-                Ok(ServerMsg::Cursor(c)) => sink.lock().unwrap().cursor(&c),
-                Ok(ServerMsg::Pong { t_us }) => {
-                    let us = now_us().saturating_sub(t_us);
-                    debug!(rtt_us = us, "Pong");
-                    rtt = Some(Duration::from_micros(us));
-                    trip.store(us, Ordering::Relaxed);
-                }
-                Ok(ServerMsg::Clipboard(text)) => {
-                    sink.lock().unwrap().content(clip::Content::text(text));
-                }
-                Ok(ServerMsg::Clip(part)) => {
-                    if let Some(c) = copied.push(part) {
-                        sink.lock().unwrap().content(c);
-                    }
-                }
-                Ok(ServerMsg::Denied(reason)) => break Err(anyhow::anyhow!(reason)),
-                Ok(ServerMsg::Apps(names)) => {
-                    info!(?names, "Apps on the server");
-                    sink.lock().unwrap().apps(&names);
-                }
-                Ok(ServerMsg::AppStarted(name)) => info!(name, "App open"),
-                Ok(ServerMsg::Files { id, entries }) => {
-                    let step = downloads.start(Purpose::Paste, id, entries, &files_cache());
-                    after(step, &ctl_tx, sink);
-                }
-                Ok(ServerMsg::Send { id, entries }) => match &opts.downloads {
-                    Some(dir) => {
-                        info!(bytes = files::total(&entries), "The server sends files");
-                        after(downloads.start(Purpose::Keep, id, entries, dir), &ctl_tx, sink);
-                    }
-                    None => {
-                        let error = Some("this client takes no files".to_owned());
-                        let _ = ctl_tx.send(ClientMsg::Received { id, error });
-                    }
-                },
-                Ok(ServerMsg::FileData(data)) => after(downloads.on_data(&data), &ctl_tx, sink),
-                Ok(ServerMsg::Received { id, error }) => {
-                    offers.remove(id);
-                    let note = match error {
-                        None => "Files sent".to_owned(),
-                        Some(e) => format!("Files not sent: {e}"),
+    let talk = async {
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let (sample, frames_lost) = {
+                        let mut c = counts.lock().unwrap();
+                        (c.packets.take(), std::mem::take(&mut c.frames_lost))
                     };
-                    info!("{note}");
-                    sink.lock().unwrap().notice(&note);
-                }
-                Ok(ServerMsg::Microphone { error }) => {
-                    // Turned off again meanwhile: nothing to do.
-                    if let Some(e) = error {
-                        (mic_wanted, resume.microphone) = (false, false);
-                        sink.lock().unwrap().notice(&format!("No microphone: {e}"));
-                    } else if mic_wanted {
-                        mic_on = true;
+                    if version >= 4
+                        && let Some(s) = sample
+                        && let Err(e) = glidedesk_proto::write_msg(
+                            &mut wr,
+                            &ClientMsg::LinkReport { received: s.received, lost: s.lost },
+                        )
+                        .await
+                    {
+                        break Err(e.into());
                     }
-                    sink.lock().unwrap().microphone(mic_on);
+                    if let Err(e) =
+                        glidedesk_proto::write_msg(&mut wr, &ClientMsg::Ping { t_us: now_us() }).await
+                    {
+                        break Err(e.into());
+                    }
+                    let stats = link::LinkStats {
+                        loss: sample.map_or(0.0, |s| s.fraction()),
+                        frames_lost,
+                        rtt,
+                    };
+                    let quality = filter.update(stats.quality()).unwrap_or(filter.shown());
+                    let warning = if quality == link::Quality::Good {
+                        None
+                    } else {
+                        // The numbers of this second, under the level the filter keeps.
+                        stats.warning().or_else(|| shown.clone())
+                    };
+                    if warning != shown {
+                        if let Some(w) = &warning {
+                            info!(warning = w.as_str(), "Link");
+                        }
+                        sink.lock().unwrap().link_warning(warning.as_deref());
+                        shown = warning;
+                    }
                 }
-                Ok(ServerMsg::FileRead(r)) => {
-                    let offer = offers.get(r.id);
-                    let ctl = ctl_tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _ = ctl.send(ClientMsg::FileData(files::answer(offer.as_deref(), &r)));
-                    });
-                }
-                Ok(ServerMsg::AppExited { name, reason }) if opts.app.as_deref() == Some(name.as_str()) => {
-                    break match reason {
+                msg = srv_rx.recv() => match msg.unwrap_or_else(|| {
+                    Err(glidedesk_proto::Error::Io(std::io::ErrorKind::UnexpectedEof.into()))
+                }) {
+                    Ok(ServerMsg::Size { width, height }) => {
+                        info!(width, height, "Desktop size");
+                        sink.lock().unwrap().reset(u32::from(width), u32::from(height), codec);
+                    }
+                    Ok(ServerMsg::Layout(monitors)) => {
+                        info!(?monitors, "Monitors");
+                        sink.lock().unwrap().layout(&monitors);
+                    }
+                    Ok(ServerMsg::MonitorSize { monitor, width, height }) => {
+                        info!(monitor, width, height, "Monitor size");
+                        sink.lock()
+                            .unwrap()
+                            .reset_monitor(monitor, u32::from(width), u32::from(height), codec);
+                    }
+                    Ok(ServerMsg::Cursor(c)) => sink.lock().unwrap().cursor(&c),
+                    Ok(ServerMsg::Pong { t_us }) => {
+                        let us = now_us().saturating_sub(t_us);
+                        debug!(rtt_us = us, "Pong");
+                        rtt = Some(Duration::from_micros(us));
+                        trip.store(us, Ordering::Relaxed);
+                    }
+                    Ok(ServerMsg::Clipboard(text)) => {
+                        sink.lock().unwrap().content(clip::Content::text(text));
+                    }
+                    Ok(ServerMsg::Clip(part)) => {
+                        if let Some(c) = copied.push(part) {
+                            sink.lock().unwrap().content(c);
+                        }
+                    }
+                    Ok(ServerMsg::Denied(reason)) => break Err(anyhow::anyhow!(reason)),
+                    Ok(ServerMsg::Apps(names)) => {
+                        info!(?names, "Apps on the server");
+                        sink.lock().unwrap().apps(&names);
+                    }
+                    Ok(ServerMsg::AppStarted(name)) => info!(name, "App open"),
+                    Ok(ServerMsg::Files { id, entries }) => {
+                        let step = downloads.start(Purpose::Paste, id, entries, &files_cache());
+                        after(step, &ctl_tx, sink);
+                    }
+                    Ok(ServerMsg::Send { id, entries }) => match &opts.downloads {
+                        Some(dir) => {
+                            info!(bytes = files::total(&entries), "The server sends files");
+                            after(downloads.start(Purpose::Keep, id, entries, dir), &ctl_tx, sink);
+                        }
                         None => {
-                            info!(name, "The app ended");
-                            Ok(())
+                            let error = Some("this client takes no files".to_owned());
+                            let _ = ctl_tx.send(ClientMsg::Received { id, error });
                         }
-                        Some(r) => Err(anyhow::anyhow!("{name}: {r}")),
-                    };
-                }
-                Ok(other) => warn!(?other, "Unexpected message"),
-                Err(e) => break Err(anyhow::Error::from(e).context("control channel")),
-            },
-            out = ctl_rx.recv() => {
-                if let Some(m) = out
-                    && let Err(e) = glidedesk_proto::write_msg(&mut wr, &m).await
-                {
-                    break Err(e.into());
-                }
-            }
-            i = async { input.recv().await.inspect(|i| resume.note(i)) } => match i {
-                Some(Input::Voice(pcm)) => {
-                    if mic_on {
-                        voice_seq = voice_seq.wrapping_add(1);
-                        let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
-                        let packet = fec::audio_packet(voice_seq, &pcm);
-                        let _ = udp.send_to(&key.seal(Direction::ToServer, seq, &packet), server).await;
+                    },
+                    Ok(ServerMsg::FileData(data)) => after(downloads.on_data(&data), &ctl_tx, sink),
+                    Ok(ServerMsg::Received { id, error }) => {
+                        offers.remove(id);
+                        let note = match error {
+                            None => "Files sent".to_owned(),
+                            Some(e) => format!("Files not sent: {e}"),
+                        };
+                        info!("{note}");
+                        sink.lock().unwrap().notice(&note);
                     }
-                }
-                Some(Input::Microphone(on)) => {
-                    if version >= 7 {
-                        mic_wanted = on;
-                        let _ = ctl_tx.send(ClientMsg::Microphone(on));
-                    } else if on {
-                        sink.lock().unwrap().notice("This server is too old to take the microphone");
-                    }
-                    if !on || version < 7 {
-                        mic_on = false;
-                        sink.lock().unwrap().microphone(false);
-                    }
-                }
-                Some(Input::Content(c)) => {
-                    if version >= 7 && !c.is_plain() {
-                        copies = copies.wrapping_add(1);
-                        match c.into_parts(copies) {
-                            Some(parts) => parts.for_each(|p| {
-                                let _ = ctl_tx.send(ClientMsg::Clip(p));
-                            }),
-                            None => warn!("What was copied is too large to send"),
+                    Ok(ServerMsg::Microphone { error }) => {
+                        // Turned off again meanwhile: nothing to do.
+                        if let Some(e) = error {
+                            (mic_wanted, resume.microphone) = (false, false);
+                            sink.lock().unwrap().notice(&format!("No microphone: {e}"));
+                        } else if mic_wanted {
+                            mic_on = true;
                         }
-                    } else if let Some(text) = c.text {
-                        let _ = ctl_tx.send(ClientMsg::Clipboard(text));
+                        sink.lock().unwrap().microphone(mic_on);
+                    }
+                    Ok(ServerMsg::FileRead(r)) => {
+                        let offer = offers.get(r.id);
+                        let ctl = ctl_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = ctl.send(ClientMsg::FileData(files::answer(offer.as_deref(), &r)));
+                        });
+                    }
+                    Ok(ServerMsg::AppExited { name, reason }) if opts.app.as_deref() == Some(name.as_str()) => {
+                        break match reason {
+                            None => {
+                                info!(name, "The app ended");
+                                Ok(())
+                            }
+                            Some(r) => Err(anyhow::anyhow!("{name}: {r}")),
+                        };
+                    }
+                    Ok(other) => warn!(?other, "Unexpected message"),
+                    Err(e) => break Err(anyhow::Error::from(e).context("control channel")),
+                },
+                out = ctl_rx.recv() => {
+                    if let Some(m) = out
+                        && let Err(e) = glidedesk_proto::write_msg(&mut wr, &m).await
+                    {
+                        break Err(e.into());
                     }
                 }
-                Some(i @ (Input::Files(_) | Input::SendFiles(_))) => {
-                    let (paths, purpose, since) = match i {
-                        Input::SendFiles(p) => (p, Purpose::Keep, 7),
-                        Input::Files(p) => (p, Purpose::Paste, 4),
-                        _ => unreachable!(),
-                    };
-                    if version < since {
-                        if purpose == Purpose::Keep {
-                            sink.lock().unwrap().notice("This server is too old to take files");
+                i = async { input.recv().await.inspect(|i| resume.note(i)) } => match i {
+                    Some(Input::Voice(pcm)) => {
+                        if mic_on {
+                            voice_seq = voice_seq.wrapping_add(1);
+                            let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
+                            let packet = fec::audio_packet(voice_seq, &pcm);
+                            let _ = udp.send_to(&key.seal(Direction::ToServer, seq, &packet), server).await;
                         }
-                        continue;
                     }
-                    let offer = match tokio::task::spawn_blocking(move || files::Offer::new(&paths)).await {
-                        Ok(Ok(o)) => o,
-                        Ok(Err(e)) => {
-                            warn!(%e, "Cannot offer the files");
+                    Some(Input::Microphone(on)) => {
+                        if version >= 7 {
+                            mic_wanted = on;
+                            let _ = ctl_tx.send(ClientMsg::Microphone(on));
+                        } else if on {
+                            sink.lock().unwrap().notice("This server is too old to take the microphone");
+                        }
+                        if !on || version < 7 {
+                            mic_on = false;
+                            sink.lock().unwrap().microphone(false);
+                        }
+                    }
+                    Some(Input::Content(c)) => {
+                        if version >= 7 && !c.is_plain() {
+                            copies = copies.wrapping_add(1);
+                            match c.into_parts(copies) {
+                                Some(parts) => parts.for_each(|p| {
+                                    let _ = ctl_tx.send(ClientMsg::Clip(p));
+                                }),
+                                None => warn!("What was copied is too large to send"),
+                            }
+                        } else if let Some(text) = c.text {
+                            let _ = ctl_tx.send(ClientMsg::Clipboard(text));
+                        }
+                    }
+                    Some(i @ (Input::Files(_) | Input::SendFiles(_))) => {
+                        let (paths, purpose, since) = match i {
+                            Input::SendFiles(p) => (p, Purpose::Keep, 7),
+                            Input::Files(p) => (p, Purpose::Paste, 4),
+                            _ => unreachable!(),
+                        };
+                        if version < since {
                             if purpose == Purpose::Keep {
-                                sink.lock().unwrap().notice(&format!("Files not sent: {e}"));
+                                sink.lock().unwrap().notice("This server is too old to take files");
                             }
                             continue;
                         }
-                        Err(_) => continue,
-                    };
-                    let entries = offer.entries.clone();
-                    debug!(files = entries.len(), bytes = offer.bytes(), ?purpose, "Offering files");
-                    let id = offers.add(purpose, offer);
-                    let _ = ctl_tx.send(match purpose {
-                        Purpose::Paste => ClientMsg::Files { id, entries },
-                        Purpose::Keep => {
-                            sink.lock().unwrap().notice("Sending files");
-                            ClientMsg::Send { id, entries }
-                        }
-                    });
-                }
-                other => match other.and_then(input_event) {
-                    Some(m) => {
-                        if let Err(e) = glidedesk_proto::write_msg(&mut wr, &m).await {
-                            break Err(e.into());
-                        }
+                        let offer = match tokio::task::spawn_blocking(move || files::Offer::new(&paths)).await {
+                            Ok(Ok(o)) => o,
+                            Ok(Err(e)) => {
+                                warn!(%e, "Cannot offer the files");
+                                if purpose == Purpose::Keep {
+                                    sink.lock().unwrap().notice(&format!("Files not sent: {e}"));
+                                }
+                                continue;
+                            }
+                            Err(_) => continue,
+                        };
+                        let entries = offer.entries.clone();
+                        debug!(files = entries.len(), bytes = offer.bytes(), ?purpose, "Offering files");
+                        let id = offers.add(purpose, offer);
+                        let _ = ctl_tx.send(match purpose {
+                            Purpose::Paste => ClientMsg::Files { id, entries },
+                            Purpose::Keep => {
+                                sink.lock().unwrap().notice("Sending files");
+                                ClientMsg::Send { id, entries }
+                            }
+                        });
                     }
-                    None => break Ok(()),
+                    other => match other.and_then(input_event) {
+                        Some(m) => {
+                            if let Err(e) = glidedesk_proto::write_msg(&mut wr, &m).await {
+                                break Err(e.into());
+                            }
+                        }
+                        None => break Ok(()),
+                    },
                 },
-            },
+            }
         }
-    } };
+    };
     let result = tokio::select! {
         r = talk => r.map_err(|e| if gone(&e) { e.context(Lost) } else { e }),
         () = silent => Err(Lost.into()),
@@ -1153,10 +1176,12 @@ async fn session(
 /// Whether the network ended the session, and not the server: that closes it.
 fn gone(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
-    let io = e.chain().find_map(|c| match c.downcast_ref::<glidedesk_proto::Error>() {
-        Some(glidedesk_proto::Error::Io(e)) => Some(e.kind()),
-        _ => c.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
-    });
+    let io = e
+        .chain()
+        .find_map(|c| match c.downcast_ref::<glidedesk_proto::Error>() {
+            Some(glidedesk_proto::Error::Io(e)) => Some(e.kind()),
+            _ => c.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+        });
     matches!(
         io,
         Some(TimedOut | ConnectionAborted | NetworkDown | NetworkUnreachable | HostUnreachable)
