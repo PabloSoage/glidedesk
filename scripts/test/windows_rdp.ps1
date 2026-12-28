@@ -25,7 +25,7 @@ function Wait-For([scriptblock] $f, $seconds = 20) {
     } while ((Get-Date) -lt $end)
     $false
 }
-function Read-Log { (Get-Content $log -Raw -ErrorAction SilentlyContinue) -replace '\x1b\[[0-9;]*m' }
+function Read-Log { ((Get-Content "$log.out", $log -ErrorAction SilentlyContinue) -join "`n") -replace '\x1b\[[0-9;]*m' }
 
 $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
 $log = Join-Path ([IO.Path]::GetTempPath()) "gd-rdp-$PID.log"
@@ -77,7 +77,7 @@ try {
     $form.Close(); $scene.Close()
 } finally {
     if (-not $server.HasExited) { Stop-Process $server }
-    if ($failed) { (Read-Log) -split "`n" | Where-Object { $_ -notmatch ' Frame |FFmpeg frame|Quality pass|Motion' } | Select-Object -Last 70 | ForEach-Object { $_.Substring(0, [Math]::Min(300, $_.Length)) } }
+    if ($failed -or $env:GD_LOG) { (Read-Log) -split "`n" | Where-Object { $_ -notmatch ' Frame |FFmpeg frame|Quality pass|Motion|libx264|_qsv|_amf' } | Select-Object -Last 70 | ForEach-Object { $_.Substring(0, [Math]::Min(300, $_.Length)) } }
 }
 Write-Host "$failed failed"
 exit [int]($failed -gt 0)
