@@ -37,6 +37,9 @@ struct Args {
     width: u16,
     #[arg(long, default_value_t = 720)]
     height: u16,
+    /// The refresh rate of the screen this pretends to have.
+    #[arg(long, default_value_t = 60)]
+    refresh: u32,
     #[arg(long, default_value_t = 8)]
     seconds: u64,
     /// Ask for this size half way through (WxH), to test resizing.
@@ -239,7 +242,7 @@ async fn main() -> Result<()> {
                 y: 0,
                 width: a.width,
                 height: a.height,
-                refresh: 60,
+                refresh: a.refresh,
                 primary: id == 0,
             })
             .collect()
@@ -261,7 +264,7 @@ async fn main() -> Result<()> {
             } else {
                 vec![VideoCodec::H264]
             },
-            refresh: 60,
+            refresh: a.refresh,
             trust: Trust::anyone(),
             app: a.app,
             monitors,

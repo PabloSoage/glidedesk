@@ -162,8 +162,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >
           sudo apt-get update && sudo apt-get install -y --no-install-recommends
-          linux-modules-extra-$(uname -r) libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavfilter-dev
+          libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavfilter-dev
           libavutil-dev libssl-dev libpam0g-dev libclang-dev xvfb ffmpeg python3-tk
+      # Where netem is not in the runner's kernel already.
+      - run: sudo modprobe sch_netem || sudo apt-get install -y linux-modules-extra-$(uname -r)
       - run: >
           cargo build --locked --release -p glidedesk-host --features glidedesk-host/x11
           -p glidedesk-client --bin glidedesk-host --bin glidedesk-dump
