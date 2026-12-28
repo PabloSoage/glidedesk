@@ -408,6 +408,22 @@ impl Forwards {
 
     /// Runs the forwards over the session's connection until it ends.
     pub async fn run(&self, mux: Mux, mut incoming: mpsc::Receiver<Incoming>) {
+        /// Also when the session is given up midway: the next one starts them again.
+        struct Down<'a>(&'a Forwards);
+        impl Drop for Down<'_> {
+            fn drop(&mut self) {
+                let mut items = self.0.0.lock().unwrap();
+                items.up = None;
+                for i in &mut items.list {
+                    if let Some(t) = i.task.take() {
+                        t.abort();
+                    }
+                    i.entry.state = State::Waiting;
+                    i.entry.connections = 0;
+                }
+            }
+        }
+        let _down = Down(self);
         let listeners = Listeners::default();
         let up = (
             mux.clone(),
@@ -449,15 +465,6 @@ impl Forwards {
                     Err(e) => inc.refuse(&e.to_string()),
                 }
             });
-        }
-        let mut items = self.0.lock().unwrap();
-        items.up = None;
-        for i in &mut items.list {
-            if let Some(t) = i.task.take() {
-                t.abort();
-            }
-            i.entry.state = State::Waiting;
-            i.entry.connections = 0;
         }
     }
 

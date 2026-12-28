@@ -23,6 +23,8 @@ pub struct DelayMeter {
     sent: VecDeque<(u32, Instant, usize)>,
     /// Delay and size of each acknowledged frame since the last `take`.
     acked: Vec<(Duration, usize)>,
+    /// Least delay of this connection.
+    least: Option<Duration>,
 }
 
 impl DelayMeter {
@@ -42,7 +44,9 @@ impl DelayMeter {
             }
             self.sent.pop_front();
             if sid == id {
-                self.acked.push((t.elapsed(), bytes));
+                let delay = t.elapsed();
+                self.acked.push((delay, bytes));
+                self.least = Some(self.least.map_or(delay, |l| l.min(delay)));
                 break;
             }
         }
@@ -50,8 +54,11 @@ impl DelayMeter {
 
     /// A new connection: its frame ids start over.
     pub fn clear(&mut self) {
-        self.sent.clear();
-        self.acked.clear();
+        *self = Self::default();
+    }
+
+    pub fn least(&self) -> Option<Duration> {
+        self.least
     }
 
     pub fn take(&mut self) -> Vec<(Duration, usize)> {
@@ -77,6 +84,34 @@ const RAISE_AFTER: Duration = Duration::from_secs(1);
 const FLOOR_WINDOW: Duration = Duration::from_secs(10);
 /// Share of lost packets that lowers the ceiling (below it, parity does the work).
 const LOSS_CUT: f32 = 0.05;
+/// Time for a cut to show in the client's reports, one a second.
+const LOSS_ANSWER: Duration = Duration::from_millis(1500);
+/// A cut after which this share of the losses remains did not help.
+const LOSS_REMAINS: f32 = 0.7;
+/// How far back the distance to the client is looked for. Longer than the floor's: frames
+/// that queue for a while must not pass for a longer way, which would let more of them queue.
+const TRIP_WINDOW: Duration = Duration::from_secs(60);
+/// Most frames on their way at a time.
+const MOST_IN_FLIGHT: u32 = 64;
+
+/// How many frames may be sent and not yet acknowledged: `base` on a short link, and on a
+/// longer one those that fit on the way there and back (`trip`) at a frame each `every`,
+/// without which that would be all that arrives in that time. At most `room` more, which is
+/// what the link has taken so far without queuing ([`Rate::room`]).
+pub fn in_flight(base: u32, trip: Duration, every: Duration, room: u32) -> u32 {
+    let way = trip.as_secs_f64() / every.as_secs_f64().max(1e-3);
+    base.saturating_add((way as u32).min(room))
+}
+
+/// A cut because of the losses, until it is known whether it helped.
+struct LossCut {
+    at: Instant,
+    /// The share lost before it.
+    loss: f32,
+    /// The ceiling before the first of the cuts that did not help.
+    bps: u32,
+    in_vain: u32,
+}
 
 pub struct Rate {
     bps: u32,
@@ -88,6 +123,11 @@ pub struct Rate {
     period_start: Instant,
     last_cut: Instant,
     clean_since: Instant,
+    /// See [`Rate::room`].
+    room: u32,
+    loss_cut: Option<LossCut>,
+    /// The share this link loses whatever is sent (a poor radio, not a full link).
+    loses: Option<f32>,
 }
 
 impl Rate {
@@ -103,6 +143,9 @@ impl Rate {
             period_start: now,
             last_cut: now,
             clean_since: now,
+            room: 0,
+            loss_cut: None,
+            loses: None,
         }
     }
 
@@ -113,7 +156,23 @@ impl Rate {
     /// The least send-to-acknowledge delay of the last few seconds (the link's round trip
     /// plus the client's decoding), once frames have been acknowledged.
     pub fn floor(&self) -> Option<Duration> {
+        self.floor_at(Instant::now())
+    }
+
+    fn floor_at(&self, now: Instant) -> Option<Duration> {
+        let recent = |t: &Instant| now.duration_since(*t) <= FLOOR_WINDOW;
+        self.mins.iter().filter(|(t, _)| recent(t)).map(|(_, d)| *d).min()
+    }
+
+    /// The same of the last minute, to tell how far the client is.
+    pub fn trip(&self) -> Option<Duration> {
         self.mins.iter().map(|(_, d)| *d).min()
+    }
+
+    /// Frames in flight the link has room for, besides the least: doubled while they do not
+    /// queue, halved when they do. A slow link looks like a long one until its queue is full.
+    pub fn room(&self) -> u32 {
+        self.room
     }
 
     /// Takes acknowledged frames; returns the new ceiling when it changes.
@@ -147,11 +206,11 @@ impl Rate {
         while self
             .mins
             .front()
-            .is_some_and(|(t, _)| now.duration_since(*t) > FLOOR_WINDOW)
+            .is_some_and(|(t, _)| now.duration_since(*t) > TRIP_WINDOW)
         {
             self.mins.pop_front();
         }
-        let floor = self.mins.iter().map(|(_, d)| *d).min().unwrap_or(delays[0]);
+        let floor = self.floor_at(now).unwrap_or(delays[0]);
 
         if fastest > floor + QUEUING {
             self.clean_since = now;
@@ -159,6 +218,7 @@ impl Rate {
                 return None;
             }
             self.last_cut = now;
+            self.room /= 2;
             let bps = (self.bps / 10 * 7).max(MIN_BPS);
             return self.set(bps);
         }
@@ -166,6 +226,7 @@ impl Rate {
             self.clean_since = now;
             return None;
         }
+        self.room = (self.room * 2 + 1).min(MOST_IN_FLIGHT);
         // Only a ceiling that frames actually reach says anything about the link.
         if now.duration_since(self.clean_since) >= RAISE_AFTER
             && used_bps * 2 >= u64::from(self.bps)
@@ -184,13 +245,38 @@ impl Rate {
     /// 4). Parity covers random losses; this only reacts to losses parity cannot sensibly
     /// cover, which on most links mean the bitrate is above what gets through: the
     /// ceiling drops (no more often than the delay cuts), and the climb back waits for a
-    /// clean second.
+    /// clean second. If as much is lost after two cuts, the link loses that much whatever is
+    /// sent: the ceiling goes back to where it was, and only more losses than that lower it.
     pub fn loss(&mut self, fraction: f32) -> Option<u32> {
         self.loss_at(fraction, Instant::now())
     }
 
     fn loss_at(&mut self, fraction: f32, now: Instant) -> Option<u32> {
-        if fraction < LOSS_CUT {
+        if let Some(loses) = self.loses {
+            if fraction <= loses * 1.5 + 0.02 {
+                // As usual here. Much less for a while: the link got better.
+                if fraction < loses / 4.0 {
+                    self.loses = (loses > LOSS_CUT / 2.0).then_some(loses * 0.8);
+                }
+                return None;
+            }
+            self.loses = None;
+        }
+        let mut before = (self.bps, 0);
+        if let Some(cut) = &self.loss_cut {
+            if now.duration_since(cut.at) < LOSS_ANSWER {
+                return None;
+            }
+            if fraction > cut.loss * LOSS_REMAINS {
+                before = (cut.bps, cut.in_vain + 1);
+            }
+            self.loss_cut = None;
+            if before.1 >= 2 {
+                self.loses = Some(fraction);
+                return self.set(before.0);
+            }
+        }
+        if fraction < LOSS_CUT && before.1 == 0 {
             return None;
         }
         self.clean_since = now;
@@ -198,6 +284,12 @@ impl Rate {
             return None;
         }
         self.last_cut = now;
+        self.loss_cut = Some(LossCut {
+            at: now,
+            loss: fraction,
+            bps: before.0,
+            in_vain: before.1,
+        });
         // Heavier losses, a deeper cut: 20 % lost takes the ceiling to 60 %.
         let keep = (1.0 - f64::from(fraction) * 2.0).clamp(0.5, 0.85);
         let bps = ((f64::from(self.bps) * keep).round() as u32).max(MIN_BPS);
@@ -347,10 +439,78 @@ mod tests {
         assert_eq!(r.loss_at(0.01, t), None);
         // 20 % lost: down to 60 %.
         assert_eq!(r.loss_at(0.2, t), Some(30_000_000));
-        // Not again within the hold.
-        assert_eq!(r.loss_at(0.2, t + CUT_HOLD / 2), None);
-        // 6 % lost: the mildest cut, to 85 %.
-        assert_eq!(r.loss_at(0.06, t + CUT_HOLD), Some(25_500_000));
+        // Not again before the client can tell.
+        assert_eq!(r.loss_at(0.2, t + CUT_HOLD), None);
+        // It helped: 6 % lost is the mildest cut, to 85 %.
+        assert_eq!(r.loss_at(0.06, t + LOSS_ANSWER), Some(25_500_000));
+        assert_eq!(r.loss_at(0.0, t + LOSS_ANSWER * 2), None);
+        assert!(r.loses.is_none());
+    }
+
+    #[test]
+    fn a_link_that_always_loses_keeps_its_rate() {
+        let mut r = Rate::new(None);
+        let mut t = Instant::now() + CUT_HOLD;
+        for loss in [0.15, 0.14, 0.16, 0.15, 0.13, 0.17] {
+            r.loss_at(loss, t);
+            t += Duration::from_secs(1);
+        }
+        for _ in 0..60 {
+            assert_eq!(r.loss_at(0.15, t), None);
+            t += Duration::from_secs(1);
+        }
+        assert_eq!(r.bps(), START_BPS);
+        // More than it used to is a full link again.
+        assert!(r.loss_at(0.4, t).is_some());
+    }
+
+    #[test]
+    fn a_full_link_is_cut_until_it_fits() {
+        let mut r = Rate::new(None);
+        let mut t = Instant::now() + CUT_HOLD;
+        for _ in 0..40 {
+            // 10 Mbit/s get through, the rest is dropped.
+            let loss = (1.0 - 10e6 / r.bps() as f32).max(0.0);
+            r.loss_at(loss, t);
+            t += Duration::from_secs(1);
+        }
+        assert!(r.bps() < 11_000_000, "{}", r.bps());
+        assert!(r.loses.is_none());
+    }
+
+    #[test]
+    fn more_frames_on_a_longer_way() {
+        let every = Duration::from_millis(16);
+        assert_eq!(in_flight(2, Duration::ZERO, every, 60), 2);
+        assert_eq!(in_flight(2, ms(5), every, 60), 2);
+        assert_eq!(in_flight(2, ms(100), every, 60), 8);
+        assert_eq!(in_flight(2, ms(100), every, 3), 5);
+        assert_eq!(in_flight(2, ms(100), Duration::ZERO, 60), 62);
+    }
+
+    #[test]
+    fn room_grows_until_frames_queue() {
+        let mut r = Rate::new(None);
+        let mut t = Instant::now();
+        let mut after = |r: &mut Rate, delay| {
+            t += CUT_HOLD;
+            r.update_at(vec![(ms(delay), 1000)], t);
+            r.room()
+        };
+        assert_eq!([100; 4].map(|d| after(&mut r, d)), [1, 3, 7, 15]);
+        assert_eq!([300, 300, 100].map(|d| after(&mut r, d)), [7, 3, 7]);
+    }
+
+    #[test]
+    fn a_queue_does_not_pass_for_distance() {
+        let mut r = Rate::new(None);
+        let mut t = Instant::now();
+        for i in 0..100 {
+            t += PERIOD;
+            r.update_at(vec![(ms(if i < 5 { 10 } else { 90 }), 1000)], t);
+        }
+        assert_eq!(r.floor_at(t), Some(ms(90)));
+        assert_eq!(r.trip(), Some(ms(10)));
     }
 
     fn fps(interval: Option<Duration>) -> Option<u32> {

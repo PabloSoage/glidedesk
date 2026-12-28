@@ -30,8 +30,15 @@ use tracing::{debug, info, warn};
 use crate::gfx::SharedSink;
 use crate::session::Input;
 
-/// While waiting for an IDR, ask again after this long.
+/// While waiting for an IDR, ask again after this long (longer on a link where the answer
+/// takes longer).
 const KEYFRAME_RETRY: Duration = Duration::from_millis(150);
+/// The server answers a ping every second: after this long without a word the connection is
+/// gone (another network, a computer that slept), whatever TCP still hopes for.
+const SILENCE: Duration = Duration::from_secs(8);
+/// How long a session whose connection was lost is looked for, and how long each try takes.
+const RESUME_FOR: Duration = Duration::from_secs(10 * 60);
+const RESUME_TRY: Duration = Duration::from_secs(4);
 /// A frame with no packet for this long when the server says it sent it is not coming.
 const SYNC_QUIET: Duration = Duration::from_millis(15);
 /// With frames waiting for the decoder, look this often whether they can be acknowledged.
@@ -197,6 +204,8 @@ struct Stream {
     asked: Instant,
     /// Received frames not acknowledged yet, oldest first.
     held: std::collections::VecDeque<u32>,
+    /// What the server is told, also over UDP.
+    reports: Vec<Vec<u8>>,
 }
 
 impl Stream {
@@ -207,10 +216,12 @@ impl Stream {
             wait: Wait::Keyframe,
             asked: Instant::now(),
             held: std::collections::VecDeque::new(),
+            reports: Vec::new(),
         }
     }
 
-    fn send(&self, ctl: &mpsc::UnboundedSender<ClientMsg>, msg: VideoMsg) {
+    fn send(&mut self, ctl: &mpsc::UnboundedSender<ClientMsg>, msg: VideoMsg) {
+        self.reports.extend(fec::report_packet(self.monitor, &msg));
         let _ = ctl.send(msg.for_monitor(self.monitor));
     }
 
@@ -222,6 +233,7 @@ impl Stream {
         sink: &SharedSink,
         ctl: &mpsc::UnboundedSender<ClientMsg>,
         spread_total: &mut Duration,
+        retry: Duration,
     ) -> (u32, u32) {
         let (mut got, mut lost) = (0, 0);
         for ev in events {
@@ -248,7 +260,7 @@ impl Stream {
                         } else {
                             sink.frame_monitor(self.monitor, &data);
                         }
-                    } else if self.asked.elapsed() > KEYFRAME_RETRY {
+                    } else if self.asked.elapsed() > retry {
                         self.asked = Instant::now();
                         self.wait = Wait::Keyframe;
                         self.send(ctl, VideoMsg::RequestKeyframe);
@@ -274,7 +286,7 @@ impl Stream {
                             self.asked = Instant::now();
                             self.send(ctl, VideoMsg::RequestKeyframe);
                         }
-                        _ if self.asked.elapsed() > KEYFRAME_RETRY => {
+                        _ if self.asked.elapsed() > retry => {
                             self.wait = Wait::Keyframe;
                             self.asked = Instant::now();
                             self.send(ctl, VideoMsg::RequestKeyframe);
@@ -324,7 +336,66 @@ impl std::fmt::Display for OldServer {
 
 impl std::error::Error for OldServer {}
 
-/// Runs a session until the server closes it or `input` sends [`Input::Disconnect`].
+/// The connection was lost with the session open.
+#[derive(Debug)]
+struct Lost;
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connection was lost")
+    }
+}
+
+impl std::error::Error for Lost {}
+
+/// What goes on in the next connection when one is lost.
+#[derive(Default)]
+struct Resume {
+    /// The session, and the certificate of its server.
+    session: Option<([u8; 16], [u8; 32])>,
+    /// The size last asked for.
+    size: Option<(u16, u16)>,
+    microphone: bool,
+}
+
+impl Resume {
+    fn note(&mut self, i: &Input) {
+        match i {
+            Input::Resize { width, height } => {
+                let side = |v: u32| v.min(u32::from(u16::MAX)) as u16;
+                self.size = Some((side(*width), side(*height)));
+            }
+            Input::Microphone(on) => self.microphone = *on,
+            _ => {}
+        }
+    }
+}
+
+/// Waits until the server of a lost connection answers again. An error if the session is no
+/// longer this client's: it must not be taken from whoever opened it meanwhile.
+async fn find_again(opts: &NativeOptions, token: [u8; 16]) -> Result<()> {
+    let since = Instant::now();
+    loop {
+        let tried = Instant::now();
+        // A tunnel is only for the session of its token.
+        match tokio::time::timeout(RESUME_TRY, attach(&opts.host, opts.port, &opts.trust, token)).await {
+            Ok(Ok(Ok(tunnel))) => {
+                tunnel.mux.close();
+                return Ok(());
+            }
+            Ok(Ok(Err(reason))) => bail!("the connection was lost, and the session with it: {reason}"),
+            Ok(Err(e)) => debug!(error = format!("{e:#}"), "Not there yet"),
+            Err(_) => debug!("No answer yet"),
+        }
+        if since.elapsed() > RESUME_FOR {
+            return Err(Lost.into());
+        }
+        tokio::time::sleep(Duration::from_secs(1).saturating_sub(tried.elapsed())).await;
+    }
+}
+
+/// Runs a session until the server closes it or `input` sends [`Input::Disconnect`]. If the
+/// connection is lost it connects again, unless another client has the session by then.
 /// Returns the SHA-256 fingerprint of the server certificate (to pin next time).
 pub async fn run(
     mut opts: NativeOptions,
@@ -332,8 +403,38 @@ pub async fn run(
     mut input: mpsc::UnboundedReceiver<Input>,
 ) -> Result<[u8; 32]> {
     let mut version = glidedesk_proto::VERSION;
+    let mut resume = Resume::default();
     loop {
-        let r = session(&opts, &sink, &mut input, version).await;
+        let r = session(&opts, &sink, &mut input, version, &mut resume).await;
+        let lost = r.as_ref().is_err_and(|e| e.is::<Lost>());
+        // Sessions have tokens from version 7.
+        if let Some((token, fingerprint)) = resume.session
+            && lost
+            && version >= 7
+        {
+            warn!("Connection lost: connecting again");
+            sink.lock().unwrap().link_warning(Some("connection lost, connecting again"));
+            opts.trust.pinned = Some(fingerprint);
+            {
+                let found = find_again(&opts, token);
+                tokio::pin!(found);
+                loop {
+                    tokio::select! {
+                        r = &mut found => break r?,
+                        i = input.recv() => match i {
+                            None | Some(Input::Disconnect) => return Ok(fingerprint),
+                            Some(i) => resume.note(&i),
+                        },
+                    }
+                }
+            }
+            sink.lock().unwrap().link_warning(None);
+            info!("Connected again");
+            if let Some(size) = resume.size {
+                (opts.width, opts.height) = size;
+            }
+            continue;
+        }
         let old = match &r {
             Err(e) => e.downcast_ref::<OldServer>().map(|o| (o.0, o.1)),
             Ok(_) => None,
@@ -521,6 +622,7 @@ async fn session(
     sink: &SharedSink,
     input: &mut mpsc::UnboundedReceiver<Input>,
     version: u32,
+    resume: &mut Resume,
 ) -> Result<[u8; 32]> {
     let invalidation = version >= 2;
     let (tls, server, fingerprint) = connect_tls(&opts.host, opts.port, &opts.trust).await?;
@@ -558,6 +660,7 @@ async fn session(
         other => bail!("unexpected first message {other:?}"),
     };
     info!(?codec, width, height, version, encryption, "Logged in");
+    resume.session = Some((token, fingerprint));
     let _tunnel = AbortOnDrop(tokio::spawn(tunnel(
         (opts.host.clone(), opts.port),
         // The server just accepted, whatever was trusted before.
@@ -621,6 +724,8 @@ async fn session(
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
     let media_flowing = Arc::new(AtomicBool::new(false));
     let counts = Arc::new(std::sync::Mutex::new(LinkCount::default()));
+    // The last round trip, in microseconds.
+    let trip = Arc::new(AtomicU64::new(0));
 
     // The number of the last packet sent: one never repeats under the same key.
     let sent = Arc::new(AtomicU64::new(0));
@@ -658,7 +763,15 @@ async fn session(
         );
         let flowing = Arc::clone(&media_flowing);
         let counts = Arc::clone(&counts);
+        let (sent, trip) = (Arc::clone(&sent), Arc::clone(&trip));
         tokio::spawn(async move {
+            let report = |s: &mut Stream| {
+                for p in s.reports.drain(..) {
+                    let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
+                    // Lost or not sent, it goes over TCP too.
+                    let _ = udp.try_send(&key.seal(Direction::ToServer, seq, &p));
+                }
+            };
             let mut buf = vec![0u8; 2048];
             let mut replay = ReplayWindow::default();
             // Monitor 0, and the others as their first packets come (version 6).
@@ -681,6 +794,7 @@ async fn session(
                         Err(_) => {
                             for s in &mut streams {
                                 s.release_acks(&sink, &ctl);
+                                report(s);
                             }
                             continue;
                         }
@@ -727,8 +841,10 @@ async fn session(
                         None => stream.frames.push(&plain),
                         Some(last) => stream.frames.sync(last, SYNC_QUIET),
                     };
+                    let trip = Duration::from_micros(trip.load(Ordering::Relaxed));
+                    let retry = KEYFRAME_RETRY.max(trip.min(Duration::from_secs(1)) * 3 / 2);
                     let (g, l) =
-                        stream.handle(events, invalidation, &sink, &ctl, &mut spread_total);
+                        stream.handle(events, invalidation, &sink, &ctl, &mut spread_total, retry);
                     got += g;
                     lost += l;
                     counts.lock().unwrap().frames_lost += l;
@@ -739,6 +855,7 @@ async fn session(
                 }
                 for s in &mut streams {
                     s.release_acks(&sink, &ctl);
+                    report(s);
                 }
                 if since.elapsed() >= Duration::from_secs(5) {
                     info!(
@@ -760,9 +877,12 @@ async fn session(
     // Server messages are read by a task of their own: `read_msg` is not cancel safe, and a
     // message cut by another branch of the select below would lose the stream's framing.
     let (srv_tx, mut srv_rx) = mpsc::unbounded_channel();
+    let heard = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let hears = Arc::clone(&heard);
     let reader = tokio::spawn(async move {
         loop {
             let m = glidedesk_proto::read_msg::<_, ServerMsg>(&mut rd).await;
+            *hears.lock().unwrap() = Instant::now();
             let end = m.is_err();
             if srv_tx.send(m).is_err() || end {
                 break;
@@ -783,7 +903,20 @@ async fn session(
     let mut copies = 0u32;
     // The microphone: whether the user wants it, whether the server takes it.
     let (mut mic_wanted, mut mic_on, mut voice_seq) = (false, false, 0u32);
-    let result = loop {
+    if resume.microphone && version >= 7 {
+        mic_wanted = true;
+        let _ = ctl_tx.send(ClientMsg::Microphone(true));
+    }
+    let silent = async {
+        loop {
+            let left = SILENCE.saturating_sub(heard.lock().unwrap().elapsed());
+            if left.is_zero() {
+                break;
+            }
+            tokio::time::sleep(left).await;
+        }
+    };
+    let talk = async { loop {
         tokio::select! {
             _ = tick.tick() => {
                 let (sample, frames_lost) = {
@@ -847,6 +980,7 @@ async fn session(
                     let us = now_us().saturating_sub(t_us);
                     debug!(rtt_us = us, "Pong");
                     rtt = Some(Duration::from_micros(us));
+                    trip.store(us, Ordering::Relaxed);
                 }
                 Ok(ServerMsg::Clipboard(text)) => {
                     sink.lock().unwrap().content(clip::Content::text(text));
@@ -889,7 +1023,7 @@ async fn session(
                 Ok(ServerMsg::Microphone { error }) => {
                     // Turned off again meanwhile: nothing to do.
                     if let Some(e) = error {
-                        mic_wanted = false;
+                        (mic_wanted, resume.microphone) = (false, false);
                         sink.lock().unwrap().notice(&format!("No microphone: {e}"));
                     } else if mic_wanted {
                         mic_on = true;
@@ -922,7 +1056,7 @@ async fn session(
                     break Err(e.into());
                 }
             }
-            i = input.recv() => match i {
+            i = async { input.recv().await.inspect(|i| resume.note(i)) } => match i {
                 Some(Input::Voice(pcm)) => {
                     if mic_on {
                         voice_seq = voice_seq.wrapping_add(1);
@@ -1000,6 +1134,10 @@ async fn session(
                 },
             },
         }
+    } };
+    let result = tokio::select! {
+        r = talk => r.map_err(|e| if gone(&e) { e.context(Lost) } else { e }),
+        () = silent => Err(Lost.into()),
     };
     hello.abort();
     media.abort();
@@ -1009,6 +1147,19 @@ async fn session(
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut wr).await;
     }
     result.map(|()| fingerprint)
+}
+
+/// Whether the network ended the session, and not the server: that closes it.
+fn gone(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    let io = e.chain().find_map(|c| match c.downcast_ref::<glidedesk_proto::Error>() {
+        Some(glidedesk_proto::Error::Io(e)) => Some(e.kind()),
+        _ => c.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+    });
+    matches!(
+        io,
+        Some(TimedOut | ConnectionAborted | NetworkDown | NetworkUnreachable | HostUnreachable)
+    )
 }
 
 /// Where the server's copied files are fetched to (one fresh folder per copy).

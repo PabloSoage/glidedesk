@@ -23,6 +23,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::VideoMsg;
+
 pub const VIDEO: u8 = 1;
 pub const AUDIO: u8 = 2;
 pub const HELLO: u8 = 3;
@@ -31,6 +33,9 @@ pub const SYNC: u8 = 4;
 pub const VIDEO2: u8 = 5;
 /// (Version 6.) [`SYNC`] for a monitor other than 0.
 pub const SYNC2: u8 = 6;
+/// From the client: a frame acknowledged or lost, besides the same over the control channel,
+/// where one lost packet holds back all that come after it. Older servers ignore it.
+pub const REPORT: u8 = 7;
 
 /// Shard payload: with the headers and encryption a packet stays under 1200 bytes, below
 /// the MTU of any usual path (VPNs included).
@@ -440,6 +445,30 @@ pub fn parse_audio(p: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(p[1..5].try_into().ok()?), &p[5..]))
 }
 
+pub fn report_packet(monitor: u8, report: &VideoMsg) -> Option<Vec<u8>> {
+    let (kind, id) = match report {
+        VideoMsg::FrameAck { frame_id } => (0, frame_id),
+        VideoMsg::InvalidateFrames { first } => (1, first),
+        VideoMsg::RequestKeyframe => return None,
+    };
+    let mut p = vec![REPORT, monitor, kind];
+    p.extend_from_slice(&id.to_le_bytes());
+    Some(p)
+}
+
+pub fn parse_report(p: &[u8]) -> Option<(u8, VideoMsg)> {
+    let &[REPORT, monitor, kind, a, b, c, d] = p else {
+        return None;
+    };
+    let id = u32::from_le_bytes([a, b, c, d]);
+    let report = match kind {
+        0 => VideoMsg::FrameAck { frame_id: id },
+        1 => VideoMsg::InvalidateFrames { first: id },
+        _ => return None,
+    };
+    Some((monitor, report))
+}
+
 pub fn hello_packet(token: &[u8; 16]) -> Vec<u8> {
     let mut p = vec![HELLO];
     p.extend_from_slice(token);
@@ -544,6 +573,22 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn reports_go_over_udp_too() {
+        let ack = VideoMsg::FrameAck { frame_id: 70_000 };
+        let lost = VideoMsg::InvalidateFrames { first: 9 };
+        for (monitor, msg) in [(0, ack), (3, lost)] {
+            let p = report_packet(monitor, &msg).unwrap();
+            assert_eq!(parse_report(&p), Some((monitor, msg)));
+            assert_eq!(parse_report(&p[1..]), None);
+            // What a server without them looks for.
+            assert_eq!(parse_hello(&p), None);
+            assert!(parse_audio(&p).is_none());
+        }
+        assert_eq!(report_packet(0, &VideoMsg::RequestKeyframe), None);
+        assert_eq!(parse_report(&[REPORT, 0, 2, 0, 0, 0, 0]), None);
     }
 
     #[test]

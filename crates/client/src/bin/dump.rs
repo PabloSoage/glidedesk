@@ -94,7 +94,16 @@ struct Args {
     /// With --native: a 440 Hz tone as the microphone.
     #[arg(long)]
     tone: bool,
+    /// Press a key this many times over a still picture (a terminal in the session, say) and
+    /// report the time until the next frame is here.
+    #[arg(long, value_name = "TIMES", default_value_t = 0)]
+    latency: usize,
 }
+
+/// Longer without a new frame than this, while the picture moves, is a freeze.
+const FREEZE: Duration = Duration::from_millis(150);
+/// Without a frame for this long the picture is still, quality passes included.
+const STILL: Duration = Duration::from_millis(500);
 
 /// Scan codes, and whether they are extended.
 #[derive(Clone)]
@@ -122,6 +131,27 @@ struct FileSink {
     layout: Vec<glidedesk_proto::Monitor>,
     others: std::collections::BTreeMap<u8, MonitorFile>,
     yuv444: bool,
+    /// When each frame of monitor 0 could be decoded.
+    arrivals: Vec<Instant>,
+}
+
+impl FileSink {
+    /// How long and how often the picture stood still from `start` to `end`, for a session
+    /// that shows something moving all the time.
+    fn freezes(&self, start: Instant, end: Instant) -> String {
+        let times: Vec<_> = std::iter::once(start)
+            .chain(self.arrivals.iter().copied())
+            .chain([end])
+            .collect();
+        let gaps = || times.windows(2).map(|w| w[1].saturating_duration_since(w[0]));
+        let long: Vec<_> = gaps().filter(|g| *g > FREEZE).collect();
+        format!(
+            "freezes {}, frozen {:.2} s, longest gap {} ms",
+            long.len(),
+            long.iter().sum::<Duration>().as_secs_f64(),
+            gaps().max().unwrap_or_default().as_millis()
+        )
+    }
 }
 
 impl VideoSink for FileSink {
@@ -175,6 +205,7 @@ impl VideoSink for FileSink {
     }
     fn frame(&mut self, data: &[u8]) {
         self.frames += 1;
+        self.arrivals.push(Instant::now());
         self.bytes += data.len() as u64;
         let _ = self.file.write_all(data);
     }
@@ -198,6 +229,7 @@ async fn main() -> Result<()> {
         layout: Vec::new(),
         others: Default::default(),
         yuv444: a.yuv444,
+        arrivals: Vec::new(),
     }));
     let monitors = if a.monitors > 1 {
         (0..a.monitors)
@@ -301,6 +333,18 @@ async fn main() -> Result<()> {
             }
         });
     }
+    if a.latency > 0 {
+        let times = key_to_frame(&sink, &tx, a.latency).await;
+        match (times.first(), times.last()) {
+            (Some(least), Some(most)) => println!(
+                "key to frame, ms: least {least:.1}, median {:.1}, most {most:.1} ({} of {})",
+                times[times.len() / 2],
+                times.len(),
+                a.latency
+            ),
+            _ => println!("key to frame: no frame came"),
+        }
+    }
     let start = Instant::now();
     let total = Duration::from_secs(a.seconds);
     let mut resized = false;
@@ -327,17 +371,22 @@ async fn main() -> Result<()> {
             break;
         }
     }
+    let end = Instant::now();
     let _ = tx.send(Input::Disconnect);
     let ended = tokio::time::timeout(Duration::from_secs(3), session).await;
     let s = sink.lock().unwrap();
     println!(
         "frames {} ({:.1} fps), {:.2} MB, resets {:?}, out {}",
         s.frames,
-        s.frames as f64 / start.elapsed().as_secs_f64(),
+        s.frames as f64 / end.duration_since(start).as_secs_f64(),
         s.bytes as f64 / 1e6,
         s.resets,
         a.out.display()
     );
+    // From the first picture on.
+    if let Some(&first) = s.arrivals.iter().find(|t| **t >= start) {
+        println!("{}", s.freezes(first, end));
+    }
     if !s.layout.is_empty() {
         println!("layout {} monitors", s.layout.len());
     }
@@ -350,4 +399,40 @@ async fn main() -> Result<()> {
         // Still closing.
         Err(_) => Ok(()),
     }
+}
+
+/// The round trip as the user feels it, without decoding and showing: milliseconds from a key
+/// to the frame it causes, sorted.
+async fn key_to_frame(
+    sink: &Mutex<FileSink>,
+    tx: &tokio::sync::mpsc::UnboundedSender<Input>,
+    times: usize,
+) -> Vec<f64> {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let last = || sink.lock().unwrap().arrivals.last().copied();
+    let mut all = Vec::new();
+    for _ in 0..times {
+        let begin = Instant::now();
+        while last().is_none_or(|t| t.elapsed() < STILL) && begin.elapsed() < LIMIT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sent = Instant::now();
+        for pressed in [true, false] {
+            let _ = tx.send(Input::Key {
+                scancode: 0x1e,
+                extended: false,
+                pressed,
+            });
+        }
+        while sent.elapsed() < LIMIT {
+            let after = sink.lock().unwrap().arrivals.iter().rev().take_while(|t| **t > sent).last().copied();
+            if let Some(t) = after {
+                all.push(t.duration_since(sent).as_secs_f64() * 1e3);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    all.sort_by(f64::total_cmp);
+    all
 }

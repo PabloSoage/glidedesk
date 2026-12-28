@@ -433,7 +433,6 @@ impl Output for RdpOutput {
         }
         let mut new_surface = false;
         if self.surface.is_none() {
-            g.set_max_frames_in_flight(max_in_flight);
             let id = g
                 .create_surface(w as u16, h as u16)
                 .context("creating the EGFX surface")?;
@@ -450,6 +449,8 @@ impl Output for RdpOutput {
                 "EGFX surface ready"
             );
         }
+        // It follows the distance to the client.
+        g.set_max_frames_in_flight(max_in_flight);
         if g.should_backpressure() {
             return Ok(Prepared::Busy);
         }

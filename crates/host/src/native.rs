@@ -91,6 +91,8 @@ struct Video {
     /// Newest frame the client acknowledged.
     acked_id: AtomicU32,
     acked: AtomicU64,
+    /// Newest frame the client said it lost: it says so twice, over UDP and over TCP.
+    lost_id: AtomicU32,
     keyframe_requested: AtomicBool,
     /// Encoder picture index of the oldest frame the client lost and asked to invalidate.
     lost: Mutex<Option<u64>>,
@@ -105,6 +107,7 @@ impl Video {
         Self {
             acked_id: AtomicU32::new(0),
             acked: AtomicU64::new(0),
+            lost_id: AtomicU32::new(0),
             keyframe_requested: AtomicBool::new(false),
             lost: Mutex::new(None),
             meter: Mutex::default(),
@@ -116,6 +119,7 @@ impl Video {
     fn reset(&self) {
         *self.lost.lock().unwrap() = None;
         self.acked_id.store(0, Ordering::SeqCst);
+        self.lost_id.store(0, Ordering::SeqCst);
         self.meter.lock().unwrap().clear();
     }
 }
@@ -160,7 +164,12 @@ pub struct NativeOutput {
 /// the last frames were lost instead of waiting for more).
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// Longest wait for acknowledgements before starting over from a keyframe.
+/// A client says something every second: one silent for this long is not coming back. Long
+/// enough for a laptop to wake up elsewhere and find its session.
+const GONE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Longest wait for acknowledgements before starting over from a keyframe (longer on a link
+/// where they take that long).
 const STALL: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Output for NativeOutput {
@@ -197,7 +206,8 @@ impl Output for NativeOutput {
         let in_flight = last.wrapping_sub(acked);
         if !new_surface && in_flight >= max_in_flight {
             let since = *self.busy_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() < STALL {
+            let least = self.video.meter.lock().unwrap().least().unwrap_or_default();
+            if since.elapsed() < STALL.max(least * 2 + STALL / 2) {
                 if since.elapsed() >= SYNC_EVERY
                     && self.synced.is_none_or(|t| t.elapsed() >= SYNC_EVERY)
                 {
@@ -263,7 +273,11 @@ impl Output for NativeOutput {
             &main.data,
             parity,
         );
+        let token = link.token;
         for (i, p) in packets.iter().enumerate() {
+            let Some(link) = guard.as_mut().filter(|l| l.token == token) else {
+                return Ok(false);
+            };
             Shared::seal_and_send(link, &self.shared.udp, peer, p);
             // Pacing: past the first burst, keep to a few times the bitrate ceiling so a
             // large frame (an IDR is hundreds of packets) does not overflow the queue of a
@@ -273,7 +287,10 @@ impl Output for NativeOutput {
                     ((i - burst) * fec::SHARD * 8) as f64 / pace_bps,
                 );
                 if let Some(wait) = due.checked_sub(start.elapsed()) {
+                    // Meanwhile the sound goes out and acknowledgements come in.
+                    drop(guard);
                     std::thread::sleep(wait);
+                    guard = self.shared.link.lock().unwrap();
                 }
             }
         }
@@ -602,6 +619,11 @@ fn udp_loop(shared: &Shared) {
             && let Some((_, pcm)) = fec::parse_audio(&plain)
         {
             voice.queue.push(pcm);
+        }
+        if let Some((monitor, report)) = fec::parse_report(&plain) {
+            drop(guard);
+            on_video(shared, monitor, report);
+            continue;
         }
         if fec::parse_hello(&plain) == Some(link.token) && link.peer != Some(from) {
             info!(%from, "Native client media path open");
@@ -984,7 +1006,10 @@ where
     let mut downloads = Fetching::default();
     let mut copied = clip::Assembly::default();
     let result = loop {
-        let msg: ClientMsg = match glidedesk_proto::read_msg(&mut rd).await {
+        let next = tokio::time::timeout(GONE, glidedesk_proto::read_msg(&mut rd)).await;
+        let msg: ClientMsg = match next.unwrap_or_else(|_| {
+            Err(glidedesk_proto::Error::Io(std::io::ErrorKind::TimedOut.into()))
+        }) {
             Ok(m) => m,
             // The client closed the connection between messages: it left.
             Err(glidedesk_proto::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1161,6 +1186,14 @@ where
     result
 }
 
+/// Keeps in `last` the newest frame number (they wrap around); whether `id` is.
+fn newest(last: &AtomicU32, id: u32) -> bool {
+    last.try_update(Ordering::SeqCst, Ordering::SeqCst, |l| {
+        (id.wrapping_sub(l) as i32 > 0).then_some(id)
+    })
+    .is_ok()
+}
+
 /// An acknowledgement, keyframe request or invalidation for the video of `monitor`.
 fn on_video(shared: &Shared, monitor: u8, msg: VideoMsg) {
     let Some(video) = shared.video.lock().unwrap().get(&monitor).cloned() else {
@@ -1169,14 +1202,20 @@ fn on_video(shared: &Shared, monitor: u8, msg: VideoMsg) {
     };
     match msg {
         VideoMsg::FrameAck { frame_id } => {
-            video.acked_id.store(frame_id, Ordering::SeqCst);
-            video.acked.fetch_add(1, Ordering::Relaxed);
+            // The same one comes over UDP and over TCP, and maybe after newer ones.
+            if newest(&video.acked_id, frame_id) {
+                video.acked.fetch_add(1, Ordering::Relaxed);
+            }
+            // Also of a frame given up as lost: it tells how far the client is.
             video.meter.lock().unwrap().acked(frame_id);
         }
         VideoMsg::RequestKeyframe => {
             video.keyframe_requested.store(true, Ordering::SeqCst);
         }
         VideoMsg::InvalidateFrames { first } => {
+            if !newest(&video.lost_id, first) {
+                return;
+            }
             let index = shared
                 .link
                 .lock()

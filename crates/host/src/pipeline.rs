@@ -45,6 +45,10 @@ pub struct Shared {
     pub layout: watch::Sender<Vec<Monitor>>,
     /// The link's bitrate ceiling, from monitor 0's rate control.
     link_bps: AtomicU32,
+    /// The way to the client and back in microseconds, from the same.
+    trip_us: AtomicU64,
+    /// [`Rate::room`], from the same.
+    room: AtomicU32,
     /// Each monitor of the layout and its pixels, for sharing the ceiling; empty with one.
     pub(crate) areas: Mutex<Vec<(u8, u64)>>,
     /// Send-to-acknowledge delays of the other monitors' frames, for the rate control.
@@ -193,7 +197,8 @@ pub struct Options {
     pub hybrid: bool,
     /// Re-encode the still image after motion until its quality settles.
     pub refine: bool,
-    /// Frames sent and not yet acknowledged; beyond this the newest frame waits.
+    /// Frames sent and not yet acknowledged; beyond this the newest frame waits. A distant
+    /// client gets more ([`crate::rate::in_flight`]).
     pub max_in_flight: u32,
     /// Highest bitrate the rate control may reach (`--max-bitrate`); none: the link decides.
     pub max_bitrate: Option<u32>,
@@ -223,6 +228,8 @@ pub struct Pipeline {
     last_sent: Option<Instant>,
     /// When the last new frame arrived from the compositor.
     last_new_frame: Instant,
+    /// Time between new frames while things move, on average.
+    frame_gap: Duration,
     /// Frames went out luma-only (AVC444 LC=1) while things moved; the chroma of the
     /// still image is owed (LC=2).
     chroma_owed: bool,
@@ -293,6 +300,7 @@ impl Pipeline {
             held_until: None,
             last_sent: None,
             last_new_frame: Instant::now(),
+            frame_gap: Duration::from_secs(1) / 60,
             chroma_owed: false,
             need_full: true,
             refine_left: 0,
@@ -388,6 +396,10 @@ impl Pipeline {
                 // full chroma follows once the image is still.
                 if self.opts.hybrid && self.last_new_frame.elapsed() < MOTION_GAP {
                     mode = Mode::LumaOnly;
+                }
+                let gap = self.last_new_frame.elapsed();
+                if gap < MOTION_GAP {
+                    self.frame_gap = (self.frame_gap * 15 + gap) / 16;
                 }
                 self.last_new_frame = Instant::now();
                 debug_dump_frame(&f);
@@ -503,6 +515,9 @@ impl Pipeline {
                 debug!(mbps = bps / 1_000_000, "Bitrate ceiling");
                 self.shared.link_bps.store(bps, Ordering::Relaxed);
             }
+            let trip = self.rate.trip().unwrap_or_default().as_micros() as u64;
+            self.shared.trip_us.store(trip, Ordering::Relaxed);
+            self.shared.room.store(self.rate.room(), Ordering::Relaxed);
         } else {
             let delays = output.take_delays();
             if !delays.is_empty() {
@@ -528,8 +543,21 @@ impl Pipeline {
         }
     }
 
+    /// How many frames may be on their way to this client.
+    fn max_in_flight(&self) -> u32 {
+        let capped = self.frame_interval().unwrap_or_default();
+        let trip = Duration::from_micros(self.shared.trip_us.load(Ordering::Relaxed));
+        let room = self.shared.room.load(Ordering::Relaxed);
+        crate::rate::in_flight(self.opts.max_in_flight, trip, self.frame_gap.max(capped), room)
+    }
+
     /// When the next new frame may go out under the frame-rate cap, if there is one.
     fn next_frame_due(&self) -> Option<Instant> {
+        Some(self.last_sent? + self.frame_interval()?)
+    }
+
+    /// The least time between frames, if the ceiling is too low for all of them.
+    fn frame_interval(&self) -> Option<Duration> {
         if !self.opts.fps_adapt {
             return None;
         }
@@ -538,8 +566,7 @@ impl Pipeline {
             (0, _) | (_, None) => *self.shared.current_size.lock().unwrap(),
             (_, Some(f)) => (f.width, f.height),
         };
-        let interval = crate::rate::frame_interval(self.applied_bps, w, h)?;
-        Some(self.last_sent? + interval)
+        crate::rate::frame_interval(self.applied_bps, w, h)
     }
 
     fn active_wants_refresh(&self) -> bool {
@@ -549,11 +576,12 @@ impl Pipeline {
 
     fn send(&mut self, frame: &Frame, mode: Mode) -> Result<()> {
         let index = self.shared.active.load(Ordering::SeqCst);
+        let max_in_flight = self.max_in_flight();
         let Some(output) = self.outputs.get_mut(index) else {
             return Ok(());
         };
         let (avc444, codec, yuv444) =
-            match output.prepare(frame.width, frame.height, self.opts.max_in_flight)? {
+            match output.prepare(frame.width, frame.height, max_in_flight)? {
                 Prepared::Absent => {
                     self.source.client_left();
                     return Ok(());

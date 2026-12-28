@@ -148,6 +148,28 @@ jobs:
       - run: sudo scripts/test/vm.sh python3 scripts/test/board.py target/release/examples/fake_usb
       - run: sudo scripts/test/vm.sh python3 scripts/test/usb.py target/release/examples/fake_usb
       - run: sudo scripts/test/vm.sh python3 scripts/test/folder.py target/release/examples/folder
+
+  # A whole session over networks that lose, delay and choke.
+  network:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          linux-modules-extra-$(uname -r) libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavfilter-dev
+          libavutil-dev libssl-dev libpam0g-dev libclang-dev xvfb ffmpeg python3-tk
+      - run: >
+          cargo build --locked --release -p glidedesk-host --features glidedesk-host/x11
+          -p glidedesk-client --bin glidedesk-host --bin glidedesk-dump
+      - run: sudo env GD_SIZE=640x360 python3 scripts/test/network.py target/release/glidedesk-host target/release/glidedesk-dump
+        timeout-minutes: 8
+
   # The Kotlin side: the Rust core is not built for it.
   android:
     runs-on: ubuntu-latest
