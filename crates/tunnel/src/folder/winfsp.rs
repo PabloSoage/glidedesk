@@ -68,7 +68,8 @@ impl From<Fault> for FspError {
 
 fn time((s, n): (i64, u32)) -> u64 {
     let t = s.saturating_add(EPOCH).max(0) as u64;
-    t.saturating_mul(10_000_000).saturating_add(u64::from(n) / 100)
+    t.saturating_mul(10_000_000)
+        .saturating_add(u64::from(n) / 100)
 }
 
 /// 0 is for no change, and so are the numbers that stop Windows from updating it.
@@ -105,7 +106,11 @@ fn tell(a: &Attr, info: &mut FileInfo) {
 /// `\a\b` as the protocol has it.
 fn path(name: &U16CStr) -> Done<Vec<u8>> {
     let name = name.to_string().map_err(|_| Fault::BadName)?;
-    let names: Vec<_> = name.split('\\').filter(|n| !n.is_empty()).map(names::from_windows).collect();
+    let names: Vec<_> = name
+        .split('\\')
+        .filter(|n| !n.is_empty())
+        .map(names::from_windows)
+        .collect();
     Ok(names.join(&b'/'))
 }
 
@@ -235,7 +240,9 @@ impl FileSystemContext for Fs {
         security_descriptor: Option<&mut [std::ffi::c_void]>,
         _resolve: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Done<FileSecurity> {
-        let a = self.remote.attr(&Op::Attr { path: path(file_name)? })?;
+        let a = self.remote.attr(&Op::Attr {
+            path: path(file_name)?,
+        })?;
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: self.put_security(security_descriptor),
@@ -304,7 +311,11 @@ impl FileSystemContext for Fs {
         }
         let (h, a) = self.remote.open(&Op::Create {
             path: path.clone(),
-            mode: if file_attributes & READ_ONLY != 0 { 0o444 } else { 0o644 },
+            mode: if file_attributes & READ_ONLY != 0 {
+                0o444
+            } else {
+                0o644
+            },
             read: true,
             write: true,
             exclusive: true,
@@ -528,13 +539,16 @@ impl FileSystemContext for Fs {
     }
 }
 
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
 /// WinFsp's library, from where its installer says it is and from nowhere else.
 fn load() -> io::Result<()> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     use windows_sys::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RegGetValueW,
     };
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
     let mut dir = [0u16; 512];
     let mut bytes = size_of_val(&dir) as u32;
     // SAFETY: strings that end in zero, and a buffer with its size.
@@ -550,14 +564,20 @@ fn load() -> io::Result<()> {
         )
     };
     let missing = || {
-        io::Error::other("mounting it on Windows takes WinFsp (https://winfsp.dev, or winget install WinFsp.WinFsp)")
+        io::Error::other(
+            "mounting it on Windows takes WinFsp (https://winfsp.dev, or winget install WinFsp.WinFsp)",
+        )
     };
     if found != 0 {
         return Err(missing());
     }
     let end = dir.iter().position(|c| *c == 0).unwrap_or(0);
     let dir = String::from_utf16_lossy(&dir[..end]);
-    let arch = if cfg!(target_arch = "aarch64") { "a64" } else { "x64" };
+    let arch = if cfg!(target_arch = "aarch64") {
+        "a64"
+    } else {
+        "x64"
+    };
     let dll = format!(r"{}\bin\winfsp-{arch}.dll", dir.trim_end_matches('\\'));
     // SAFETY: the whole path of a library that only an administrator can have put there.
     if unsafe { LoadLibraryW(wide(&dll).as_ptr()) }.is_null() {
@@ -634,6 +654,37 @@ pub struct Mounted {
     pub at: std::path::PathBuf,
 }
 
+/// Whether the user keeps a network drive on that letter: a service does not see it among the
+/// drives, and it would hide the service's.
+fn network_drive(user: &str, letter: u8) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_USERS, KEY_READ, RegCloseKey, RegOpenKeyExW};
+    let path = wide(&format!(r"{user}\Network\{}", char::from(letter)));
+    let mut key = std::ptr::null_mut();
+    // SAFETY: a string that ends in zero and an out parameter, closed when it is filled.
+    unsafe {
+        let found = RegOpenKeyExW(HKEY_USERS, path.as_ptr(), 0, KEY_READ, &mut key) == 0;
+        if found {
+            RegCloseKey(key);
+        }
+        found
+    }
+}
+
+/// How many volumes there are on `at` (`Z:`), one on top of the other.
+fn owners(at: &str) -> usize {
+    let mut buf = [0u16; 2048];
+    // SAFETY: a string that ends in zero; the buffer's size is given.
+    let n = unsafe {
+        windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW(
+            wide(at).as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    };
+    let names = buf[..n as usize].split(|&c| c == 0);
+    names.filter(|n| !n.is_empty()).count()
+}
+
 /// Mounts it on the last free drive letter, for `user` ([`myself`]).
 pub fn mount(remote: &Remote, name: &str, w: &Welcome, user: &str) -> io::Result<Mounted> {
     load()?;
@@ -663,16 +714,26 @@ pub fn mount(remote: &Remote, name: &str, w: &Welcome, user: &str) -> io::Result
         .read_only_volume(w.read_only);
     let mut host: FileSystemHost<Fs> = FileSystemHost::new(p, fs).map_err(err)?;
     host.start().map_err(err)?;
+    // One at a time: Windows gives a letter to whoever asks, on top of who had it.
+    static LETTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = LETTERS.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: no parameters.
     let used = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     let mut last = io::Error::other("no drive letter is free");
     for letter in (b'D'..=b'Z').rev() {
-        if used & (1 << (letter - b'A')) != 0 {
+        if used & (1 << (letter - b'A')) != 0 || network_drive(user, letter) {
             continue;
         }
         let at = format!("{}:", char::from(letter));
         match host.mount(&at) {
-            Ok(()) => return Ok(Mounted { host, at: at.into() }),
+            // Another program took it at the same time.
+            Ok(()) if owners(&at) > 1 => host.unmount(),
+            Ok(()) => {
+                return Ok(Mounted {
+                    host,
+                    at: at.into(),
+                });
+            }
             Err(e) => last = err(e),
         }
     }

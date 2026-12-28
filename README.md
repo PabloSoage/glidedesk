@@ -162,7 +162,7 @@ of every server and client follow below.
 |---|---|---|---|
 | Install | nothing (built into Windows) | one program (Windows, Linux, Android, Termux) | nothing |
 | Transport | TCP (TLS) | video over UDP with FEC, the rest over TLS | WebRTC (UDP, DTLS-SRTP) |
-| On a lossy link (Wi-Fi, mobile) | a lost packet stalls everything until it is resent | the picture keeps going | retransmission and keyframe requests, as video calls |
+| On a lossy link (Wi-Fi, mobile) | a lost packet stalls everything until it is resent | the picture keeps going | lost packets are sent again: fine with few losses, slower with many |
 | Codec | H.264 4:2:0 | HEVC (where the client decodes it in hardware) or H.264 | HEVC (Chrome, Edge, Safari with hardware support) or H.264 |
 | Decoding | the client's | on the GPU (D3D11VA on Windows, VA-API or NVDEC on Linux, MediaCodec on Android) | the browser's (GPU where available) |
 | Refresh rate | the server's (`--refresh`, default 120) | the client's screen (60, 120, 144 Hz...) | the server's |
@@ -722,7 +722,22 @@ The bitrate follows the link by itself (see above), and when the link is too slo
 picture size the frame rate drops too (to 15 fps at the least) rather than every frame
 blurring; `--max-bitrate` caps it for metered links. For the lowest latency over the
 Internet use the glidedesk clients: their video goes over UDP with error correction, where
-RDP's TCP stalls on every lost packet.
+RDP's TCP stalls on every lost packet. When the connection is lost they look for the server
+for up to ten minutes and go on with the same session, forwarded ports included.
+
+Measured on a simulated network (720p at 60 Hz, software encoder, `scripts/test/network.py`,
+which also runs on every push; Chrome drawing without a GPU), frames a second shown:
+
+| Network | glidedesk client | Chrome |
+|---|---|---|
+| No losses | 60 | 55 |
+| 1 % lost | 60 | 53 |
+| 5 % lost | 60 | 30 |
+| 15 % lost | 51 | 20 |
+| 100 ms round trip | 56 | 57 |
+| 50 ms round trip, jitter and 1 % lost | 58 | 55 |
+| 300 ms round trip | 49 | not measured |
+| 3 Mbit/s | 40 | not measured |
 
 ### Through WireGuard (recommended)
 
