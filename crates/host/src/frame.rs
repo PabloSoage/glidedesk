@@ -61,8 +61,8 @@ const SPARE_BUFFERS: usize = 3;
 
 impl Recycler {
     /// An empty buffer that can hold `len` bytes without allocating.
-    // Only the Windows capture copies into its own buffers.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // Not every capture copies into its own buffers.
+    #[cfg_attr(not(any(windows, feature = "x11")), allow(dead_code))]
     pub fn take(&self, len: usize) -> Vec<u8> {
         let mut spare = self.0.lock().unwrap();
         // Buffers of another size (the desktop changed) are dropped.

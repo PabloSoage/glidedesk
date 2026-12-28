@@ -20,6 +20,7 @@ TMP = tempfile.mkdtemp(prefix="gd-net-")
 SCREEN = f":{100 + os.getpid() % 30000}"
 SECONDS = int(os.environ.get("GD_SECONDS", "12"))
 SIZE = os.environ.get("GD_SIZE", "1280x720")
+FPS = os.environ.get("GD_FPS", "60")
 WIDTH, HEIGHT = SIZE.split("x")
 failed, running = [], []
 
@@ -75,7 +76,7 @@ def watch(name, seconds=SECONDS):
 
 def moving():
     p = start("picture", "ffplay", "-loglevel", "error", "-an", "-noborder", "-left", "0", "-top", "0",
-              "-f", "lavfi", f"testsrc2=size={SIZE}:rate=60", DISPLAY=SCREEN, SDL_AUDIODRIVER="dummy")
+              "-f", "lavfi", f"testsrc2=size={SIZE}:rate={FPS}", DISPLAY=SCREEN, SDL_AUDIODRIVER="dummy")
     time.sleep(1.5)
     return p
 
@@ -142,7 +143,7 @@ def main():
     os.environ["DISPLAY"] = SCREEN
     wanted = sys.argv[3:] or [*CASES, "latency", "cut-3", "cut-20"]
     start("x", "Xvfb", SCREEN, "-screen", "0", f"{SIZE}x24", "-nolisten", "tcp"); time.sleep(1.5)
-    host = start("host", HOST, "serve", "--x11", SCREEN, "--encoder", "software", "--no-web", "--user", "gd", "--fps", "60", *HOST_ARGS, **ENV, **FRESH)
+    host = start("host", HOST, "serve", "--x11", SCREEN, "--encoder", "software", "--no-web", "--user", "gd", "--fps", FPS, *HOST_ARGS, **ENV, **FRESH)
     start("web", sys.executable, "-m", "http.server", "-b", "127.0.0.1", "-d", TMP, "7002")
     time.sleep(3)
     if host.poll() is not None: sys.exit(open(f"{TMP}/host.log").read())

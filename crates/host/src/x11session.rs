@@ -1,8 +1,9 @@
 //! An existing X11 display as the session: Termux's termux-x11 (with XFCE or similar), or a
 //! Linux desktop running on X.
 //!
-//! - Frames: the root window read with GetImage whenever the DAMAGE extension reports a
-//!   change, at most `fps` times a second, BGRX in system memory (32-bit pixels).
+//! - Frames: the root window read, through shared memory where the server has it, whenever
+//!   the DAMAGE extension reports a change, at most `fps` times a second, BGRX in system
+//!   memory (32-bit pixels).
 //! - Pointer: the shape from XFIXES, for the client to draw.
 //! - Input: XTEST fake events (key codes are evdev + 8, as on X servers using evdev/xkb).
 //!
@@ -26,8 +27,9 @@ use x11rb::protocol::xproto::{
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 
-use crate::frame::{CursorEvent, CursorShape, Frame, FrameData, FrameReceiver, Source};
+use crate::frame::{CursorEvent, CursorShape, Frame, FrameData, FrameReceiver, Recycler, Source};
 use crate::input::{Input, InputBackend};
+use crate::x11shm::Shared;
 
 pub struct X11Session {
     pub size: (u32, u32),
@@ -125,9 +127,10 @@ pub fn start(display: Option<&str>, fps: u32) -> Result<X11Session> {
             let mut dirty = true;
             let mut cursor_dirty = true;
             let mut last = Instant::now() - interval;
+            let mut screen = Screen::new(conn, root);
             loop {
                 loop {
-                    match conn.poll_for_event() {
+                    match screen.conn.poll_for_event() {
                         Ok(Some(Event::DamageNotify(_))) => dirty = true,
                         Ok(Some(Event::XfixesCursorNotify(_))) => cursor_dirty = true,
                         Ok(Some(Event::ConfigureNotify(e)))
@@ -148,27 +151,25 @@ pub fn start(display: Option<&str>, fps: u32) -> Result<X11Session> {
                 }
                 if cursor_dirty {
                     cursor_dirty = false;
-                    if let Some(c) = cursor_shape(&conn) {
+                    if let Some(c) = cursor_shape(&screen.conn) {
                         let _ = cursor_tx.send(Some(c));
                     }
                 }
-                if !dirty || last.elapsed() < interval {
-                    std::thread::sleep(Duration::from_millis(2));
+                let due = interval.saturating_sub(last.elapsed());
+                if !dirty || !due.is_zero() {
+                    let most = Duration::from_millis(2);
+                    std::thread::sleep(if dirty { due.min(most) } else { most });
                     continue;
                 }
                 dirty = false;
                 last = Instant::now();
                 // Clear the damage first: changes during the read show up as new damage.
-                let _ = conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
-                let image = conn
-                    .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, w as u16, h as u16, !0)
-                    .ok()
-                    .and_then(|c| c.reply().ok());
-                let Some(image) = image else {
+                let _ = screen.conn.damage_subtract(damage, x11rb::NONE, x11rb::NONE);
+                let Some((data, recycle)) = screen.read(w, h) else {
                     warn!("GetImage failed");
                     // A display that shrank before its ConfigureNotify arrived: read its size
                     // again and retry.
-                    if let Some(g) = conn.get_geometry(root).ok().and_then(|c| c.reply().ok()) {
+                    if let Some(g) = screen.conn.get_geometry(root).ok().and_then(|c| c.reply().ok()) {
                         (w, h) = (u32::from(g.width), u32::from(g.height));
                     }
                     dirty = true;
@@ -178,12 +179,12 @@ pub fn start(display: Option<&str>, fps: u32) -> Result<X11Session> {
                     width: w,
                     height: h,
                     data: FrameData::Cpu {
-                        data: image.data,
+                        data,
                         stride: w * 4,
                     },
                     damage: None,
                     captured: last,
-                    recycle: None,
+                    recycle,
                 });
             }
         })?;
@@ -198,6 +199,61 @@ pub fn start(display: Option<&str>, fps: u32) -> Result<X11Session> {
             root,
         },
     })
+}
+
+/// Reads the root window.
+struct Screen {
+    conn: RustConnection,
+    root: u32,
+    memory: Option<Shared>,
+    /// Whether the server shares memory, until it turns out that it does not.
+    shares: bool,
+    spare: Recycler,
+}
+
+impl Screen {
+    fn new(conn: RustConnection, root: u32) -> Self {
+        Self {
+            conn,
+            root,
+            memory: None,
+            shares: true,
+            spare: Recycler::default(),
+        }
+    }
+
+    fn read(&mut self, w: u32, h: u32) -> Option<(Vec<u8>, Option<Recycler>)> {
+        let len = w as usize * h as usize * 4;
+        if self.shares && self.memory.as_ref().is_none_or(|m| m.len() < len) {
+            if let Some(old) = self.memory.take() {
+                old.close(&self.conn);
+            }
+            match Shared::new(&self.conn, len) {
+                Ok(m) => self.memory = Some(m),
+                Err(e) => {
+                    info!(error = format!("{e:#}"), "No shared memory with the X server");
+                    self.shares = false;
+                }
+            }
+        }
+        if let Some(m) = &self.memory {
+            let mut data = self.spare.take(len);
+            return match m.read(&self.conn, self.root, (w, h), &mut data) {
+                Ok(()) => Some((data, Some(self.spare.clone()))),
+                Err(e) => {
+                    debug!(error = format!("{e:#}"), "Reading the X display");
+                    None
+                }
+            };
+        }
+        let image = self
+            .conn
+            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, w as u16, h as u16, !0)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some((image.data, None))
+    }
 }
 
 /// The current pointer image (XFIXES gives premultiplied ARGB, rows top-down) in the RDP

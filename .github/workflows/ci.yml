@@ -123,6 +123,9 @@ jobs:
       - run: scripts/test/windows_drivers.ps1
       - run: python -X utf8 scripts/test/windows_service.py target/release/glidedesk-host.exe target/release/glidedesk-dump.exe
         timeout-minutes: 10
+      # Microsoft's own client.
+      - run: scripts/test/windows_rdp.ps1 target/release/glidedesk-host.exe
+        timeout-minutes: 5
       - run: |
           $env:OPENSSL_DIR = $env:FFMPEG_DIR; $env:OPENSSL_STATIC = '1'
           cargo clippy --locked -p glidedesk-host --no-default-features --features web --all-targets -- -D warnings

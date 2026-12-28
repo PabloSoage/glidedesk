@@ -46,7 +46,7 @@ glidedesk-proto = { path = "../proto", features = ["ring", "tls", "images"] }
 glidedesk-tunnel = { path = "../tunnel" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 socket2 = { version = "0.6", features = ["all"] }
-x11rb = { version = "0.14", default-features = false, features = ["damage", "xfixes", "xtest"], optional = true }
+x11rb = { version = "0.14", default-features = false, features = ["damage", "shm", "xfixes", "xtest"], optional = true }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rayon = "1"
 ring = "0.17"

@@ -70,6 +70,8 @@ mod winsession;
 mod winvdisplay;
 #[cfg(feature = "x11")]
 mod x11session;
+#[cfg(feature = "x11")]
+mod x11shm;
 #[cfg(all(feature = "x11", not(target_os = "android")))]
 mod x11clip;
 
