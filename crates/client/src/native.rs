@@ -43,6 +43,10 @@ const RESUME_TRY: Duration = Duration::from_secs(4);
 const SYNC_QUIET: Duration = Duration::from_millis(15);
 /// With frames waiting for the decoder, look this often whether they can be acknowledged.
 const ACK_POLL: Duration = Duration::from_millis(2);
+/// Logged in and nothing over UDP for this long: something on the way blocks it.
+const NO_MEDIA: Duration = Duration::from_secs(4);
+/// What the user reads then, instead of a black window and a round trip that looks fine.
+const NO_MEDIA_WARNING: &str = "no video: UDP from the server does not arrive (a firewall?)";
 /// Socket buffers for UDP: a large frame arrives as a burst of hundreds of packets.
 pub const UDP_BUFFER: usize = 8 << 20;
 /// How often the link is reported to the server (version 4), pinged and shown.
@@ -918,6 +922,7 @@ async fn session(
     let mut rtt: Option<Duration> = None;
     let mut filter = link::QualityFilter::default();
     let mut shown: Option<String> = None;
+    let began = Instant::now();
     // Files: ours as offered to the server, and the server's being fetched.
     let mut offers = files::Offers::default();
     let mut downloads = files::Downloads::default();
@@ -967,7 +972,11 @@ async fn session(
                         rtt,
                     };
                     let quality = filter.update(stats.quality()).unwrap_or(filter.shown());
-                    let warning = if quality == link::Quality::Good {
+                    let blocked =
+                        !media_flowing.load(Ordering::Relaxed) && began.elapsed() >= NO_MEDIA;
+                    let warning = if blocked {
+                        Some(NO_MEDIA_WARNING.to_owned())
+                    } else if quality == link::Quality::Good {
                         None
                     } else {
                         // The numbers of this second, under the level the filter keeps.

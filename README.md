@@ -739,6 +739,10 @@ which also runs on every push; Chrome drawing without a GPU), frames a second sh
 | 300 ms round trip | 49 | not measured |
 | 3 Mbit/s | 40 | not measured |
 
+And on a real one, a Windows laptop away from home over WireGuard (about 60 ms round trip and
+14 Mbit/s): 54 frames a second at 720p and 44 at 1080p, where the software encoder was the limit,
+with nothing lost, and a median of 86 ms from a key to its picture.
+
 ### Through WireGuard (recommended)
 
 A [WireGuard](https://www.wireguard.com/) tunnel needs one UDP port open and keeps the
@@ -785,6 +789,10 @@ Without a VPN, forward on the router the ports of the clients you use, to the se
 | glidedesk (native) | 3391/tcp and 3391/udp: the same port number for both (login and control over TCP, video and sound over UDP) |
 | RDP (`mstsc`, FreeRDP) | 3389/tcp; also 3389/udp for RDP's UDP transport |
 | Moonlight (`--gamestream`) | 47984, 47989 and 48010/tcp; 47998, 47999 and 48000/udp |
+
+If you can log in but the client says *no video: UDP from the server does not arrive*, the TCP
+port passes and the UDP one does not: open 3391/udp as well. A server inside WSL 2 with mirrored
+networking gives the same, as its answers leave from another port and firewalls drop them.
 
 The browser client is not reachable through port forwarding: its media goes to the address
 the server sees on its own side of the router, so use a VPN for it (or a server with a public

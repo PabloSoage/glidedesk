@@ -191,9 +191,22 @@ def cut(seconds):
         ok(name + ", its port", "client-net.log" in web)
     finally: network(); stop(p)
 
+def blocked():
+    """No UDP from the server, as behind a firewall: the user is told, and the picture comes once it passes."""
+    p = moving()
+    try:
+        sh("tc", "qdisc", "add", "dev", "gd0", "clsact")
+        sh("tc", "filter", "add", "dev", "gd0", "egress", "protocol", "ip", "u32", "match", "ip", "protocol", "17", "0xff", "action", "drop")
+        c = subprocess.Popen(dump(seconds=14), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dict(os.environ, **ENV))
+        time.sleep(8); sh("tc", "qdisc", "del", "dev", "gd0", "clsact")
+        out, err = c.communicate(timeout=60); open(f"{TMP}/udp-blocked.client.log", "w").write(err + out)
+        ok("udp-blocked, the user is told", "UDP from the server does not arrive" in err)
+        ok("udp-blocked, the picture comes", int(re.search(r"frames (\d+)", out)[1]) > 30, out.splitlines()[0])
+    finally: sh("tc", "qdisc", "del", "dev", "gd0", "clsact", check=False); stop(p)
+
 def main():
     os.environ["DISPLAY"] = SCREEN
-    wanted = sys.argv[3:] or [*CASES, "another-address", "latency", *WEB, "web-cut-3", "cut-3", "cut-20"]
+    wanted = sys.argv[3:] or [*CASES, "another-address", "udp-blocked", "latency", *WEB, "web-cut-3", "cut-3", "cut-20"]
     start("x", "Xvfb", SCREEN, "-screen", "0", f"{SIZE}x24", "-nolisten", "tcp"); time.sleep(1.5)
     host = start("host", HOST, "serve", "--x11", SCREEN, "--encoder", "software", "--web-bind", "0.0.0.0:3390", "--user", "gd", "--fps", FPS, *HOST_ARGS, **ENV, **FRESH)
     start("web", sys.executable, "-m", "http.server", "-b", "127.0.0.1", "-d", TMP, "7002")
@@ -201,6 +214,7 @@ def main():
     if host.poll() is not None: sys.exit(open(f"{TMP}/host.log").read())
     if set(wanted) & {*CASES}: pictures(wanted)
     if "another-address" in wanted: another()
+    if "udp-blocked" in wanted: blocked()
     if "latency" in wanted: latency()
     if pages := [w for w in wanted if w.startswith("web-")]: web(pages)
     for w in wanted:
