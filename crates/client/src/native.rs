@@ -718,7 +718,8 @@ async fn session(
         s.set_nonblocking(true)?;
         UdpSocket::from_std(s.into())?
     };
-    udp.connect(server).await?;
+    // Not connected: a server with several addresses, or behind something that changes its
+    // port, answers from another one. What counts is the seal of each packet.
     let udp = Arc::new(udp);
 
     let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -742,7 +743,7 @@ async fn session(
             loop {
                 let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
                 let p = key.seal(Direction::ToServer, seq, &fec::hello_packet(&token));
-                let _ = udp.send(&p).await;
+                let _ = udp.send_to(&p, server).await;
                 let wait = if flowing.load(Ordering::Relaxed) {
                     1000
                 } else {
@@ -769,7 +770,7 @@ async fn session(
                 for p in s.reports.drain(..) {
                     let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
                     // Lost or not sent, it goes over TCP too.
-                    let _ = udp.try_send(&key.seal(Direction::ToServer, seq, &p));
+                    let _ = udp.try_send_to(&key.seal(Direction::ToServer, seq, &p), server);
                 }
             };
             let mut buf = vec![0u8; 2048];
@@ -787,9 +788,9 @@ async fn session(
             let mut spread_total = Duration::ZERO;
             loop {
                 let received = if streams.iter().all(|s| s.held.is_empty()) {
-                    udp.recv(&mut buf).await
+                    udp.recv_from(&mut buf).await
                 } else {
-                    match tokio::time::timeout(ACK_POLL, udp.recv(&mut buf)).await {
+                    match tokio::time::timeout(ACK_POLL, udp.recv_from(&mut buf)).await {
                         Ok(r) => r,
                         Err(_) => {
                             for s in &mut streams {
@@ -800,7 +801,7 @@ async fn session(
                         }
                     }
                 };
-                let Ok(n) = received else {
+                let Ok((n, _)) = received else {
                     continue;
                 };
                 let Some((seq, plain)) = key.open(Direction::ToClient, &buf[..n]) else {
@@ -1062,7 +1063,7 @@ async fn session(
                         voice_seq = voice_seq.wrapping_add(1);
                         let seq = sent.fetch_add(1, Ordering::Relaxed) + 1;
                         let packet = fec::audio_packet(voice_seq, &pcm);
-                        let _ = udp.send(&key.seal(Direction::ToServer, seq, &packet)).await;
+                        let _ = udp.send_to(&key.seal(Direction::ToServer, seq, &packet), server).await;
                     }
                 }
                 Some(Input::Microphone(on)) => {
