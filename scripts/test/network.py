@@ -167,8 +167,10 @@ def web(wanted):
             time.sleep(4); clean, *_, text = b.watch(6); ok("web-clean", clean > 10, text)
             for name in wanted:
                 if name == "web-cut-3":
-                    network("loss 100%"); time.sleep(3); network(); time.sleep(5)
-                    fps, _, _, text = b.watch(5); ok(name, fps > clean / 2, text); continue
+                    network("loss 100%"); time.sleep(3); network(); fps = 0; end = time.time() + 25
+                    # The browser's estimate of the link takes some seconds to come back.
+                    while fps <= clean / 2 and time.time() < end: fps, _, _, text = b.watch(3)
+                    ok(name, fps > clean / 2, text + f", {25 - end + time.time():.0f} s later"); continue
                 down, up, *_ = CASES[name[4:]]; network(down, up); time.sleep(3)
                 fps, _, _, text = b.watch(SECONDS); ok(name, fps > WEB[name], text); network(); time.sleep(3)
     finally: network(); stop(p)
