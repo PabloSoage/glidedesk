@@ -43,8 +43,15 @@ $vrBuild = $args -contains '--vr'
 $rest = $args | Where-Object { $_ -notin '--host', '--vr' }
 $installRoot = if ($hostBuild) { "$repo\vcpkg_installed_host" } else { "$repo\vcpkg_installed" }
 [string[]]$features = if ($hostBuild) { '--x-feature=host' } else { @() }
+$lib = "$installRoot\$triplet\lib\avcodec.lib"
+$before = if (Test-Path $lib) { (Get-FileHash $lib).Hash }
 & $vcpkg install --triplet $triplet --x-manifest-root=$repo --x-install-root=$installRoot @features
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+# Cargo keeps the FFmpeg it linked the first time: without this, a new one would not get in.
+if ($before -ne (Get-FileHash $lib).Hash) {
+    cargo clean -p ffmpeg-sys-next
+    cargo clean --release -p ffmpeg-sys-next
+}
 
 $env:FFMPEG_DIR = "$installRoot\$triplet"
 $cargoArgs = @(if ($rest -contains '--debug') { $rest | Where-Object { $_ -ne '--debug' } } else { @('--release') + $rest })

@@ -3,8 +3,8 @@
 //! decoders otherwise. H.264 and HEVC, 4:2:0 and (HEVC Range Extensions) 4:4:4. Decoded
 //! pictures come back in system memory for the renderer: NV12, or planar 4:4:4; on Windows,
 //! 4:2:0 ones stay on the GPU when the window is drawn by the same one ([`crate::shared`]). (FFmpeg 8
-//! decodes HEVC 4:4:4 on VA-API and NVDEC, not D3D11VA: on Windows it falls back to
-//! software.)
+//! decodes HEVC 4:4:4 on VA-API and NVDEC, not D3D11VA: on Windows an NVIDIA GPU does it with
+//! NVDEC, and without one it falls back to software.)
 //!
 //! Low-latency settings: no frame threading (it holds pictures back), `LOW_DELAY`, one picture
 //! out per access unit. If the GPU refuses a stream (an unsupported profile or size), FFmpeg
@@ -149,9 +149,15 @@ unsafe extern "C" fn get_format(
         let wanted = (*ctx).opaque as usize as i32;
         let mut p = formats;
         let mut first_sw = ff::AVPixelFormat::AV_PIX_FMT_NONE;
+        #[cfg(windows)]
+        let mut nvdec = false;
         while *p != ff::AVPixelFormat::AV_PIX_FMT_NONE {
             if *p as i32 == wanted {
                 return *p;
+            }
+            #[cfg(windows)]
+            {
+                nvdec |= *p == ff::AVPixelFormat::AV_PIX_FMT_CUDA;
             }
             let desc = ff::av_pix_fmt_desc_get(*p);
             if first_sw == ff::AVPixelFormat::AV_PIX_FMT_NONE
@@ -162,10 +168,50 @@ unsafe extern "C" fn get_format(
             }
             p = p.add(1);
         }
+        #[cfg(windows)]
+        if wanted >= 0 && nvdec && use_nvdec(ctx) {
+            debug!("D3D11VA does not take the stream; decoding with NVDEC");
+            return ff::AVPixelFormat::AV_PIX_FMT_CUDA;
+        }
         if wanted >= 0 {
             debug!("The GPU did not take the stream; decoding in software");
         }
         first_sw
+    }
+}
+
+/// Sets `ctx` up to decode this stream with NVDEC, for what D3D11VA does not do (4:4:4).
+/// False without an NVIDIA GPU, if it cannot, or if `--gpu` says another one.
+///
+/// # Safety
+/// Only from `get_format`, with its context.
+#[cfg(windows)]
+unsafe fn use_nvdec(ctx: *mut ff::AVCodecContext) -> bool {
+    let cuda = ff::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA;
+    if device_for(cuda).is_none() {
+        return false;
+    }
+    // SAFETY: plain FFmpeg API use, as avcodec_get_hw_frames_parameters documents it; the
+    // frames context keeps its own reference to the device.
+    unsafe {
+        let (mut device, mut frames) = (ptr::null_mut(), ptr::null_mut());
+        let mut e = ff::av_hwdevice_ctx_create(&mut device, cuda, ptr::null(), ptr::null_mut(), 0);
+        if e >= 0 {
+            let format = ff::AVPixelFormat::AV_PIX_FMT_CUDA;
+            e = ff::avcodec_get_hw_frames_parameters(ctx, device, format, &mut frames);
+        }
+        if e >= 0 {
+            e = ff::av_hwframe_ctx_init(frames);
+        }
+        ff::av_buffer_unref(&mut device);
+        if e < 0 {
+            debug!(error = averror(e), "No NVDEC");
+            ff::av_buffer_unref(&mut frames);
+            return false;
+        }
+        ff::av_buffer_unref(&mut (*ctx).hw_frames_ctx);
+        (*ctx).hw_frames_ctx = frames;
+        true
     }
 }
 
@@ -349,8 +395,11 @@ fn to_picture(f: &ff::AVFrame, received: std::time::Instant) -> Result<Picture> 
     if is(P::AV_PIX_FMT_YUV444P) || is(P::AV_PIX_FMT_YUVJ444P) {
         // Rows packed to `w`: the two chroma planes then share one stride.
         let tight = |i: usize| -> Vec<u8> {
-            let ls = f.linesize[i] as usize;
-            plane(i, h).chunks(ls).flat_map(|row| &row[..w]).copied().collect()
+            let mut out = Vec::with_capacity(w * h);
+            for row in plane(i, h).chunks(f.linesize[i] as usize) {
+                out.extend_from_slice(&row[..w]);
+            }
+            out
         };
         return Ok(Picture {
             width: w as u32,
@@ -409,9 +458,9 @@ fn to_picture(f: &ff::AVFrame, received: std::time::Instant) -> Result<Picture> 
         let mut uv = vec![0u8; cw * 2 * ch];
         for row in 0..ch {
             let dst = &mut uv[row * cw * 2..(row + 1) * cw * 2];
-            for (x, pair) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                pair[0] = u[row * us + x];
-                pair[1] = v[row * vs + x];
+            let line = u[row * us..].iter().zip(&v[row * vs..]);
+            for (pair, (u, v)) in dst.as_chunks_mut::<2>().0.iter_mut().zip(line) {
+                *pair = [*u, *v];
             }
         }
         (uv, cw * 2)

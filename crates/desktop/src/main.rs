@@ -97,7 +97,7 @@ struct Args {
     codec: CodecChoice,
     /// Ask for HEVC 4:4:4 (full chroma: sharp coloured text) from servers started with
     /// `--yuv444`. Native protocol; HEVC even without a GPU decoder (FFmpeg decodes 4:4:4 in
-    /// software where the GPU cannot, e.g. D3D11VA on Windows).
+    /// software where the GPU cannot, e.g. AMD and Intel ones on Windows).
     #[arg(long)]
     yuv444: bool,
     /// Do not share the clipboard.

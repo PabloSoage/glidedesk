@@ -634,6 +634,57 @@ mod tests {
         data.chunks(row as usize).flat_map(|r| &r[..w as usize * 4]).copied().collect()
     }
 
+    /// Where the access units of an Annex B stream start, and its end: each one starts at a
+    /// parameter set (or SEI, delimiter) or a first slice after a slice.
+    fn access_units(data: &[u8], codec: VideoCodec) -> Vec<usize> {
+        let (mut starts, mut slice_before) = (vec![], true);
+        for i in 0..data.len() - 6 {
+            if data[i..i + 3] == [0, 0, 1] {
+                let (slice, first) = match codec {
+                    VideoCodec::Hevc => (data[i + 3] >> 1 & 0x3f < 32, data[i + 5] & 0x80 != 0),
+                    VideoCodec::H264 => (matches!(data[i + 3] & 0x1f, 1..=5), data[i + 4] & 0x80 != 0),
+                };
+                if slice_before && (!slice || first) {
+                    starts.push(i.saturating_sub(1));
+                    slice_before = false;
+                }
+                slice_before |= slice;
+            }
+        }
+        starts.push(data.len());
+        starts
+    }
+
+    /// Every GPU of this computer that takes NV12 textures.
+    fn gpus() -> Vec<(String, wgpu::Device, wgpu::Queue)> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+            .into_iter()
+            .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            .filter_map(|a| {
+                let (device, queue) = pollster::block_on(a.request_device(&wgpu::DeviceDescriptor {
+                    required_features: wgpu::Features::TEXTURE_FORMAT_NV12,
+                    ..Default::default()
+                }))
+                .inspect_err(|e| println!("{}: {e}", a.get_info().name))
+                .ok()?;
+                Some((a.get_info().name, device, queue))
+            })
+            .collect()
+    }
+
+    /// A decoder on the GPU of `device`, handing over textures or going through memory.
+    fn decoder_on(device: &wgpu::Device, codec: VideoCodec, shared: bool) -> Decoder {
+        crate::shared::enable(device);
+        let decoder = Decoder::new(codec, true).unwrap();
+        if !shared {
+            crate::shared::disable();
+        }
+        decoder
+    }
+
     /// The same frames through shared textures and through system memory look the same.
     /// Needs a GPU that decodes HEVC, and a stream (Annex B) in GLIDEDESK_TEST_HEVC:
     /// `cargo test --release -p glidedesk-desktop shared -- --ignored --nocapture`
@@ -642,58 +693,89 @@ mod tests {
     fn shared_pictures_look_the_same() {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let data = std::fs::read(std::env::var("GLIDEDESK_TEST_HEVC").unwrap()).unwrap();
-        // Access units: each starts at a parameter set or a first slice after a slice.
-        let mut starts = vec![];
-        let mut slice_before = true;
-        for i in 0..data.len() - 6 {
-            if data[i..i + 3] == [0, 0, 1] {
-                let kind = data[i + 3] >> 1 & 0x3f;
-                if slice_before && (kind >= 32 || data[i + 5] & 0x80 != 0) {
-                    starts.push(i.saturating_sub(1));
-                    slice_before = false;
+        let starts = access_units(&data, VideoCodec::Hevc);
+        for (name, device, queue) in gpus() {
+            println!("{name}");
+            let mut all = vec![];
+            for shared in [false, true] {
+                let mut painter = Painter::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
+                let mut decoder = decoder_on(&device, VideoCodec::Hevc, shared);
+                let mut pictures = vec![];
+                for au in starts.windows(2).take(60) {
+                    let Some((p, _)) = decoder.decode(&data[au[0]..au[1]], Instant::now()).unwrap() else { continue };
+                    assert_eq!(matches!(p.chroma, Chroma::Shared(_)), shared);
+                    let (w, h) = (p.width, p.height);
+                    pictures.push(drawn(&mut painter, &p, w, h));
                 }
-                slice_before |= kind < 32;
+                all.push(pictures);
+            }
+            assert!(all[0].len() > 10 && all[0].len() == all[1].len());
+            assert_ne!(all[0][0], *all[0].last().unwrap(), "the test video must move");
+            for (n, (a, b)) in all[0].iter().zip(&all[1]).enumerate() {
+                let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(worst <= 1, "picture {n} differs by {worst}");
             }
         }
-        starts.push(data.len());
+    }
 
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::DX12;
-        let instance = wgpu::Instance::new(desc);
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::TEXTURE_FORMAT_NV12,
-            ..Default::default()
-        }))
-        .unwrap();
-        println!("{}", adapter.get_info().name);
-        let mut all = vec![];
-        for shared in [false, true] {
-            if shared { crate::shared::enable(&device) } else { crate::shared::disable() }
-            let mut painter = Painter::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
-            let mut decoder = Decoder::new(VideoCodec::Hevc, true).unwrap();
-            let (mut pictures, mut time) = (vec![], std::time::Duration::ZERO);
-            for au in starts.windows(2) {
-                let t = Instant::now();
-                let Some((p, _)) = decoder.decode(&data[au[0]..au[1]], t).unwrap() else { continue };
-                assert_eq!(matches!(p.chroma, Chroma::Shared(_)), shared);
-                painter.upload(&p);
-                time += t.elapsed();
-                let (w, h) = (p.width, p.height);
-                pictures.push(drawn(&mut painter, &p, w, h));
+    /// How long a picture takes from its data to drawn, on every GPU and in software. Streams
+    /// (Annex B; `.h264`, else HEVC) in GLIDEDESK_TEST_VIDEO, separated by `;`:
+    /// `cargo test --release -p glidedesk-desktop decoding_times -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, needs a GPU"]
+    fn decoding_times() {
+        let gpus = gpus();
+        for file in std::env::var("GLIDEDESK_TEST_VIDEO").unwrap().split(';') {
+            let codec = if file.ends_with(".h264") { VideoCodec::H264 } else { VideoCodec::Hevc };
+            let data = std::fs::read(file).unwrap();
+            let starts = access_units(&data, codec);
+            println!("{file}");
+            for (name, device, queue) in &gpus {
+                let mut last_drawn = vec![];
+                for way in ["texture", "memory", "software"] {
+                    let mut decoder = match way {
+                        "software" => Decoder::new(codec, false).unwrap(),
+                        _ => decoder_on(device, codec, way == "texture"),
+                    };
+                    let mut painter = Painter::new(device.clone(), queue.clone(), wgpu::TextureFormat::Rgba8Unorm);
+                    let (mut decode, mut total, mut on_gpu, mut handed) = (vec![], vec![], 0, 0);
+                    let mut last = None;
+                    for au in starts.windows(2) {
+                        let t = Instant::now();
+                        let (p, hw) = match decoder.decode(&data[au[0]..au[1]], t) {
+                            Ok(Some(d)) => d,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                println!("  {name}, {way}: {e:#}");
+                                break;
+                            }
+                        };
+                        decode.push(t.elapsed());
+                        painter.upload(&p);
+                        painter.queue.submit([]);
+                        painter.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                        total.push(t.elapsed());
+                        on_gpu += usize::from(hw);
+                        handed += usize::from(matches!(p.chroma, Chroma::Shared(_)));
+                        last = Some(p);
+                    }
+                    let Some(p) = last else { continue };
+                    last_drawn.push(drawn(&mut painter, &p, p.width, p.height));
+                    let ms = |v: &mut Vec<std::time::Duration>, q: usize| {
+                        v.sort();
+                        v[(v.len() - 1) * q / 100].as_secs_f64() * 1000.0
+                    };
+                    println!(
+                        "  {name}, {way}: {} pictures ({on_gpu} by the GPU, {handed} as textures), decode {:.2} ms (p99 {:.2}), with upload {:.2} ms (p99 {:.2})",
+                        total.len(), ms(&mut decode, 50), ms(&mut decode, 99), ms(&mut total, 50), ms(&mut total, 99),
+                    );
+                }
+                // Whoever decodes it, the last picture is the same.
+                for other in last_drawn.iter().skip(1) {
+                    let worst = last_drawn[0].iter().zip(other).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(worst <= Some(1), "{name}: the last picture differs by {worst:?}");
+                }
             }
-            println!(
-                "shared {shared}: {} pictures, {:.2} ms each to decode and hand over",
-                pictures.len(),
-                time.as_secs_f64() * 1000.0 / pictures.len() as f64
-            );
-            all.push(pictures);
-        }
-        assert!(all[0].len() > 10 && all[0].len() == all[1].len());
-        assert_ne!(all[0][0], *all[0].last().unwrap(), "the test video must move");
-        for (n, (a, b)) in all[0].iter().zip(&all[1]).enumerate() {
-            let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-            assert!(worst <= 1, "picture {n} differs by {worst}");
         }
     }
 }

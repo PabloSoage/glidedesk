@@ -414,8 +414,8 @@ software. `--software-decode` forces the CPU (and H.264). With more than one GPU
 say); the picture still shows on whichever screen the window is on. `--codec h264` or
 `--codec hevc` overrides the automatic choice; `--no-clipboard` keeps the clipboard local.
 `--yuv444` asks a server started with `--yuv444` for HEVC 4:4:4 (sharp coloured text); FFmpeg
-decodes it on VA-API or NVDEC where the GPU can, in software otherwise (always on Windows:
-D3D11VA has no HEVC 4:4:4 in FFmpeg).
+decodes it on VA-API or NVDEC where the GPU can, in software otherwise (on Windows, that is
+without an NVIDIA GPU: D3D11VA has no HEVC 4:4:4 in FFmpeg).
 
 `--monitors all` (or `--monitors 1,2`, numbered left to right as the log lists them; the
 **Monitors** field of the connection window) spreads the desktop over several monitors of this
